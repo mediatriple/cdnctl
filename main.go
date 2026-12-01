@@ -24,7 +24,7 @@ import (
 	"time"
 )
 
-var version = "0.38.0"
+var version = "0.39.0"
 
 // installChannel records how this binary was distributed. Direct downloads and
 // `go install` builds keep the default and may self-update; builds packaged for
@@ -264,11 +264,13 @@ Usage:
   cdnctl object-storage bindings create --account <uuid> --app <app_uuid> --bucket <bucket_uuid> --access-key <key_uuid> --env-prefix S3
   cdnctl object-storage bindings delete --account <uuid> --app <app_uuid> --binding <binding_uuid> --yes
   cdnctl init [--dir .] [--json] [--dry-run] [--method auto|git|compose|source] [--no-agent-bridge] [--wait]
-                (--wait: paket eksikse satin alma URL'ini gosterir ve odeme panelde
-                 bitince OTOMATIK devam eder — 30 dk yoklama, 15 sn aralikla)
-                (projeyi tanır, lokal AI agent'ları bulur ve AGENTS.md/CLAUDE.md'ye deploy
-                 talimatı yazar, cdnctl.yaml üretir; eksik paket varsa satın alma URL'i verir —
-                 ödeme tarayıcıda biter, init yeniden çalıştırılınca kaldığı yerden sürer)
+                (detects the stack and local AI agents, writes deploy notes to
+                 AGENTS.md/CLAUDE.md, writes cdnctl.yaml and, for a stack it knows
+                 (node, python, go, php, static site in . or public/ dist/ site/ www/),
+                 a Dockerfile when there is none; with no package it prints the purchase
+                 URL — payment finishes in the browser and a rerun resumes)
+                (--wait: when the package is missing, prints the purchase URL and resumes
+                 by itself once payment completes — polls every 15 s for 30 min)
   cdnctl deploy [--dir .] [--account <uuid>] [--name <app>] [--dockerfile Dockerfile] [--app <app_uuid>] [--skip-checks] [--healthcheck /health | --no-healthcheck | --healthcheck-type http|tcp|none]
                 (new app with no /health route: asks; without a terminal, one of the health flags is required)
                 (add-ons declared under "addons:" in cdnctl.yaml — postgres, redis, mysql,
@@ -276,19 +278,21 @@ Usage:
                  are enabled and ready BEFORE a new app's first deploy; on an existing app
                  a declared add-on that is missing is enabled, one that exists is left as
                  it is, and nothing is ever disabled or deleted for being absent from the file)
-                (kaynagi tar'lar, yukler, platformda Kaniko ile build eder, uygulamayi
-                 yeni imaja cevirir — yoksa olusturur+expose eder; git/registry GEREKMEZ)
-  cdnctl deploy-token create [--account <uuid>] [--name "agent"]   (duz metin BIR KEZ gosterilir)
+                (archives the folder, uploads it, builds it on the platform with Kaniko
+                 and moves the app to the new image — creating and exposing it first if
+                 there is none; no git and no registry needed)
+  cdnctl deploy-token create [--account <uuid>] [--name "agent"]   (plain text shown ONCE)
   cdnctl deploy-token list [--account <uuid>]
   cdnctl deploy-token revoke --id <token_id> [--account <uuid>]
-                (deploy-only kapsam: kaynak yukle/build + uygulama yasam dongusu.
-                 Agent'a bu token verilir: cdnctl configure --token cdnctl_...  —
-                 panel/DNS/faturalamaya ASLA uzanamaz)
-  cdnctl mcp    (cdnctl'i MCP sunucusu yapar: lokal AI agent'lar deploy/check/status
-                 araclarini dogrudan kullanir — stdio, Claude Code/Cursor uyumlu)
+                (deploy-only scope: source upload/build + app lifecycle; created from a
+                 cdnctl login session. Hand it to an agent: cdnctl configure --token cdnctl_...
+                 — it can never reach the panel, DNS or billing)
+  cdnctl mcp    (runs cdnctl as an MCP server: local AI agents call its deploy/check/status
+                 tools directly — stdio, works with Claude Code and Cursor)
   cdnctl check [--dir .] [--json]
-                (deploy ÖNCESİ lokal karne: localhost bind, kodda secret, SQLite,
-                 healthcheck eksikliği... hata varsa exit 1 — kod makineden çıkmaz)
+                (local report card BEFORE deploy: localhost bind, secrets in code, SQLite,
+                 missing healthcheck (code and nginx/Apache/Caddy configs)... exit 1 on
+                 errors — nothing leaves your machine)
   cdnctl purge --account <uuid> --path /sitemap.xml [--path /other] [--type exact|prefix|variants] [--save]
   cdnctl purge --account <uuid> --paths "/a,/b,/c" [--type prefix]
       --type exact     (default) just that URL

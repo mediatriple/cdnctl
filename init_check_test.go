@@ -1187,3 +1187,81 @@ func TestDetectPortIgnoresPrefixedServicePorts(t *testing.T) {
 		t.Errorf("bare PORT=3000 not detected, got %d", got)
 	}
 }
+
+// A plain HTML site kept in public/ (nothing else in the root) is a static
+// site: init used to call it "unknown" and write no Dockerfile at all.
+func TestDetectStaticSiteInPublicFolder(t *testing.T) {
+	dir := writeFixture(t, map[string]string{
+		"public/index.html": "<h1>hi</h1>\n",
+		"public/style.css":  "body{}\n",
+	})
+	info := detectProject(dir)
+	if info.Language != "static" || info.StaticRoot != "public" {
+		t.Fatalf("detectProject = %q root %q, want static from public", info.Language, info.StaticRoot)
+	}
+	if _, err := writeDockerfile(dir, info); err != nil {
+		t.Fatalf("writeDockerfile: %v", err)
+	}
+	body, _ := os.ReadFile(filepath.Join(dir, "Dockerfile"))
+	if !strings.Contains(string(body), "COPY public/ /usr/share/nginx/html") {
+		t.Errorf("the site folder, not the project root, should be served:\n%s", body)
+	}
+}
+
+// Laravel keeps public/index.php, not index.html, and is matched before the
+// static fallback; a public/index.html beside composer.json+artisan must not
+// turn a Laravel app into a static site.
+func TestLaravelWithPublicIndexHTMLStaysPHP(t *testing.T) {
+	dir := writeFixture(t, map[string]string{
+		"composer.json":     "{}\n",
+		"artisan":           "#!/usr/bin/env php\n",
+		"public/index.php":  "<?php\n",
+		"public/index.html": "<h1>x</h1>\n",
+	})
+	if got := detectProject(dir).Language; got != "php" {
+		t.Errorf("Language = %q, want php", got)
+	}
+}
+
+// The generated static template answers /health itself, so check stays clean
+// and deploy configures the HTTP probe; the root-served site does not publish
+// the agent notes init writes.
+func TestStaticDockerfileServesHealth(t *testing.T) {
+	dir := writeFixture(t, map[string]string{"index.html": "<h1>hi</h1>\n"})
+	if _, err := writeDockerfile(dir, detectProject(dir)); err != nil {
+		t.Fatalf("writeDockerfile: %v", err)
+	}
+	body, _ := os.ReadFile(filepath.Join(dir, "Dockerfile"))
+	if !strings.Contains(string(body), "location = /health") {
+		t.Errorf("static template should answer /health:\n%s", body)
+	}
+	if !projectHasHealthRoute(dir) {
+		t.Error("projectHasHealthRoute should see the template's /health")
+	}
+	ignore, _ := os.ReadFile(filepath.Join(dir, ".dockerignore"))
+	for _, want := range []string{"AGENTS.md", "CLAUDE.md"} {
+		if !strings.Contains(string(ignore), want) {
+			t.Errorf(".dockerignore should keep %s out of the served root:\n%s", want, ignore)
+		}
+	}
+}
+
+// A static site's /health lives in its nginx config. check used to warn
+// no-healthcheck and deploy dropped the probe, because *.conf was never read.
+func TestHealthRouteInNginxConfig(t *testing.T) {
+	dir := writeFixture(t, map[string]string{
+		"public/index.html": "<h1>hi</h1>\n",
+		"nginx.conf":        "server {\n    listen 8080;\n    location = /health { return 200 \"ok\"; }\n    location / { proxy_pass http://127.0.0.1:3000; }\n}\n",
+	})
+	if !projectHasHealthRoute(dir) {
+		t.Error("projectHasHealthRoute should find location = /health in nginx.conf")
+	}
+	for _, f := range runChecks(dir) {
+		if f.Rule == "no-healthcheck" {
+			t.Errorf("no-healthcheck should not fire when nginx.conf serves /health")
+		}
+		if f.Rule == "bind-localhost" {
+			t.Errorf("an nginx upstream on 127.0.0.1 is not the app binding localhost: %+v", f)
+		}
+	}
+}
