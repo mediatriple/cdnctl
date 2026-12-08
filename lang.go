@@ -134,6 +134,9 @@ func maybeAskLanguageOnce(command string, args parsedArgs) {
 	switch command {
 	case "mcp", "version", "--version", "help", "--help", "configure":
 		return
+	// acme runs as certbot's hook, unattended (certbot's renewal timer).
+	case "acme":
+		return
 	}
 	if args.Bools["json"] || os.Getenv("CI") != "" {
 		return

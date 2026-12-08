@@ -24,7 +24,7 @@ import (
 	"time"
 )
 
-var version = "0.39.0"
+var version = "0.40.0"
 
 // installChannel records how this binary was distributed. Direct downloads and
 // `go install` builds keep the default and may self-update; builds packaged for
@@ -89,6 +89,18 @@ func run(args []string) error {
 	if value, ok := parsed.Options["lang"]; ok {
 		langOverride = value
 	}
+	// An unknown flag stops here, before anything is asked, read or sent.
+	checked := parsed
+	if command == "waf" {
+		checked = parseArgsWithSwitches(args[1:], wafSwitches) // its switches never take a value
+	}
+	// waf exempt and waf exclusions already refuse unknown options with their own usage.
+	ownCheck := command == "waf" && len(checked.Positionals) > 0 && (checked.Positionals[0] == "exempt" || checked.Positionals[0] == "exclusions")
+	if !ownCheck {
+		if err := checkFlags(command, checked); err != nil {
+			return err
+		}
+	}
 	maybeAskLanguageOnce(command, parsed)
 
 	switch command {
@@ -137,6 +149,10 @@ func run(args []string) error {
 		return cmdMcp(parsed)
 	case "deploy-token":
 		return cmdDeployToken(parsed)
+	case "acme":
+		return cmdAcme(parsed)
+	case "acme-token":
+		return cmdAcmeToken(parsed)
 	default:
 		// Naming the command matters: printing the bare usage banner looks
 		// identical to "that command does not exist", which is how someone on
@@ -287,6 +303,23 @@ Usage:
                 (deploy-only scope: source upload/build + app lifecycle; created from a
                  cdnctl login session. Hand it to an agent: cdnctl configure --token cdnctl_...
                  — it can never reach the panel, DNS or billing)
+  cdnctl acme certbot-command --domain example.com [--wildcard] --email you@example.com [--account <uuid>]
+                (prints the certbot command that gets a Let's Encrypt certificate for the
+                 domain — and with --wildcard for *.domain too — through DNS validation, plus
+                 the renewal check; the domain's DNS zone must be hosted in this account and
+                 its nameservers must point to CDN.com.tr. The private key stays on your server)
+  cdnctl acme hook auth [--account <uuid>] [--timeout 180]
+  cdnctl acme hook cleanup [--account <uuid>]
+                (certbot's --manual-auth-hook and --manual-cleanup-hook: read CERTBOT_DOMAIN and
+                 CERTBOT_VALIDATION, publish or remove the _acme-challenge TXT value, and auth
+                 waits until every authoritative nameserver answers it — at most --timeout
+                 seconds, progress on stderr; exit 0 only on success)
+  cdnctl acme-token create [--account <uuid>] [--name "web1"]   (plain text shown ONCE)
+  cdnctl acme-token list [--account <uuid>]
+  cdnctl acme-token revoke --id <token_id> [--account <uuid>]
+                (acme-only scope: it can only publish and remove _acme-challenge records in the
+                 account's DNS zones. Save it on the certbot server with
+                 cdnctl configure --token cdnctl_acme_... or pass it as CDNCTL_TOKEN)
   cdnctl mcp    (runs cdnctl as an MCP server: local AI agents call its deploy/check/status
                  tools directly — stdio, works with Claude Code and Cursor)
   cdnctl check [--dir .] [--json]
@@ -349,7 +382,7 @@ Usage:
 Destructive commands (delete/revoke/purge all) require an explicit --yes flag.
 
 Environment:
-  CDN_ENDPOINT, CDN_ACCESS_TOKEN, CDNCTL_BASE_URL, CDNCTL_BIN_DIR
+  CDN_ENDPOINT, CDN_ACCESS_TOKEN (or CDNCTL_TOKEN), CDN_ACCOUNT, CDNCTL_BASE_URL, CDNCTL_BIN_DIR
 
 Config:
   ~/.cdn/config.json
@@ -2362,7 +2395,11 @@ func endpoint(cfg config, path string) string {
 	// komutlar tam-yetkili oturumla da çalışsın diye yönlendirme burada, şeffafça
 	// yapılır. Kapsam dışı bir accounts/ ucu token'la 404 döner — bilerek: token
 	// deploy dışında hiçbir şeye uzanamaz.
-	if strings.HasPrefix(cfg.Token, "cdnctl_") && strings.HasPrefix(p, "accounts/") {
+	// ACME-only token (cdnctl_acme_…, `cdnctl acme-token create`): only the /acme-token
+	// surface, the _acme-challenge records of the account's zones.
+	if strings.HasPrefix(cfg.Token, acmeTokenPrefix) && strings.HasPrefix(p, "accounts/") {
+		p = "acme-token/" + p
+	} else if strings.HasPrefix(cfg.Token, "cdnctl_") && strings.HasPrefix(p, "accounts/") {
 		p = "deploy-token/" + p
 	}
 	return strings.TrimRight(cfg.Endpoint, "/") + "/api/" + p

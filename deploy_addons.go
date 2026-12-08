@@ -360,7 +360,8 @@ func parseManifestAddonSection(raw string) ([]addonSpec, []string, error) {
 // deployTokenInUse: a cdnctl_ token reaches the deploy surface only, and add-ons
 // are not on it.
 func deployTokenInUse() bool {
-	return strings.HasPrefix(readConfig().Token, "cdnctl_")
+	token := readConfig().Token
+	return strings.HasPrefix(token, "cdnctl_") && !strings.HasPrefix(token, acmeTokenPrefix)
 }
 
 func deployTokenCannotEnable(specs []addonSpec) string {
