@@ -59,8 +59,9 @@ var commandFlags = map[string][]string{
 	"deploy":         {"account", "dir", "name", "dockerfile", "app", "skip_checks", "yes", "healthcheck", "healthcheck_type", "no_healthcheck", "no_wait", "timeout", "json"},
 	"waf":            {"account", "range", "format", "rule", "path", "prefix", "field", "dry_run", "yes"},
 	"deploy-token":   {"account", "name", "id"},
-	"acme":           {"account", "domain", "wildcard", "email", "timeout"},
+	"acme":           {"account", "domain", "wildcard", "email", "timeout", "verbose"},
 	"acme-token":     {"account", "name", "id"},
+	"cert":           {"account", "domain", "wildcard", "id", "out_dir", "reload", "print_cron", "json"},
 	"container":      containerFlags,
 	"object-storage": containerFlags,
 }

@@ -377,9 +377,9 @@ func TestUsageDocumentsTheDeployWaitAndManifestAddons(t *testing.T) {
 	}
 }
 
-func TestVersionIs0400(t *testing.T) {
-	if version != "0.40.0" {
-		t.Fatalf("expected version 0.40.0, got %s", version)
+func TestVersionIs0410(t *testing.T) {
+	if version != "0.41.0" {
+		t.Fatalf("expected version 0.41.0, got %s", version)
 	}
 }
 

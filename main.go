@@ -24,7 +24,7 @@ import (
 	"time"
 )
 
-var version = "0.40.0"
+var version = "0.41.0"
 
 // installChannel records how this binary was distributed. Direct downloads and
 // `go install` builds keep the default and may self-update; builds packaged for
@@ -93,6 +93,8 @@ func run(args []string) error {
 	checked := parsed
 	if command == "waf" {
 		checked = parseArgsWithSwitches(args[1:], wafSwitches) // its switches never take a value
+	} else if command == "cert" {
+		checked = parseArgsWithSwitches(args[1:], certSwitches)
 	}
 	// waf exempt and waf exclusions already refuse unknown options with their own usage.
 	ownCheck := command == "waf" && len(checked.Positionals) > 0 && (checked.Positionals[0] == "exempt" || checked.Positionals[0] == "exclusions")
@@ -153,6 +155,8 @@ func run(args []string) error {
 		return cmdAcme(parsed)
 	case "acme-token":
 		return cmdAcmeToken(parsed)
+	case "cert":
+		return cmdCert(parseArgsWithSwitches(args[1:], certSwitches))
 	default:
 		// Naming the command matters: printing the bare usage banner looks
 		// identical to "that command does not exist", which is how someone on
@@ -308,18 +312,34 @@ Usage:
                  domain — and with --wildcard for *.domain too — through DNS validation, plus
                  the renewal check; the domain's DNS zone must be hosted in this account and
                  its nameservers must point to CDN.com.tr. The private key stays on your server)
-  cdnctl acme hook auth [--account <uuid>] [--timeout 180]
-  cdnctl acme hook cleanup [--account <uuid>]
+  cdnctl acme hook auth [--account <uuid>] [--timeout 180] [--verbose]
+  cdnctl acme hook cleanup [--account <uuid>] [--verbose]
                 (certbot's --manual-auth-hook and --manual-cleanup-hook: read CERTBOT_DOMAIN and
                  CERTBOT_VALIDATION, publish or remove the _acme-challenge TXT value, and auth
                  waits until every authoritative nameserver answers it — at most --timeout
-                 seconds, progress on stderr; exit 0 only on success)
+                 seconds; exit 0 only on success. Silent on success (certbot shows any hook
+                 output as error output); on a failure or timeout the progress and the panel's
+                 message go to stderr. --verbose or CDNCTL_ACME_VERBOSE=1: progress as it happens)
   cdnctl acme-token create [--account <uuid>] [--name "web1"]   (plain text shown ONCE)
   cdnctl acme-token list [--account <uuid>]
   cdnctl acme-token revoke --id <token_id> [--account <uuid>]
                 (acme-only scope: it can only publish and remove _acme-challenge records in the
-                 account's DNS zones. Save it on the certbot server with
+                 account's DNS zones, and list, create and download the account's origin server
+                 certificates (cdnctl cert). Save it on the server with
                  cdnctl configure --token cdnctl_acme_... or pass it as CDNCTL_TOKEN)
+  cdnctl cert list [--account <uuid>] [--json]
+  cdnctl cert create --domain example.com [--wildcard] [--account <uuid>]
+                (origin server certificates the panel issues and renews by itself, about 30 days
+                 before they expire: for example.com, and with --wildcard for *.example.com too.
+                 The domain's DNS zone must be hosted in this account and its nameservers must
+                 point to CDN.com.tr. list shows ID, names, status, expiry and last download)
+  cdnctl cert pull (--domain example.com | --id <id>) --out-dir /etc/ssl/example.com [--reload "systemctl reload nginx"] [--account <uuid>]
+                (writes fullchain.pem, cert.pem, chain.pem (0644) and privkey.pem (0600) into
+                 --out-dir and then runs --reload; when the files already hold that certificate
+                 it writes nothing and reloads nothing — safe to run every day. Exit 1 when the
+                 certificate is not issued yet or the reload command fails)
+  cdnctl cert pull --print-cron (--domain example.com | --id <id>) --out-dir /etc/ssl/example.com [--reload "systemctl reload nginx"] [--account <uuid>]
+                (prints a daily crontab line for that pull, with this binary's full path)
   cdnctl mcp    (runs cdnctl as an MCP server: local AI agents call its deploy/check/status
                  tools directly — stdio, works with Claude Code and Cursor)
   cdnctl check [--dir .] [--json]

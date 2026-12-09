@@ -137,6 +137,11 @@ func maybeAskLanguageOnce(command string, args parsedArgs) {
 	// acme runs as certbot's hook, unattended (certbot's renewal timer).
 	case "acme":
 		return
+	// cert pull runs from cron, unattended.
+	case "cert":
+		if len(args.Positionals) > 0 && args.Positionals[0] == "pull" {
+			return
+		}
 	}
 	if args.Bools["json"] || os.Getenv("CI") != "" {
 		return

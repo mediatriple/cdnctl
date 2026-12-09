@@ -37,6 +37,50 @@ var (
 
 const acmeTokenPrefix = "cdnctl_acme_"
 
+// acmeHookLog is what a hook says about its progress. certbot shows everything a hook writes to
+// stderr under "Hook ... ran with error output", so a successful run says nothing: the lines are
+// kept and written only when the hook fails (with the failure itself), or as they happen with
+// --verbose or CDNCTL_ACME_VERBOSE=1. A CAA warning is the exception: it is always written, since
+// Let's Encrypt refuses the certificate after the hook succeeded.
+type acmeHookLog struct {
+	verbose bool
+	lines   []string
+}
+
+func newAcmeHookLog(args parsedArgs) *acmeHookLog {
+	verbose := args.Bools["verbose"]
+	switch strings.ToLower(strings.TrimSpace(option(args, "verbose", ""))) {
+	case "1", "true", "yes":
+		verbose = true
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("CDNCTL_ACME_VERBOSE"))) {
+	case "1", "true", "yes":
+		verbose = true
+	}
+	return &acmeHookLog{verbose: verbose}
+}
+
+func (l *acmeHookLog) say(line string) {
+	line = strings.TrimRight(line, "\n")
+	if l.verbose {
+		fmt.Fprintln(os.Stderr, line)
+		return
+	}
+	l.lines = append(l.lines, line)
+}
+
+// fail writes the kept progress (not already shown) before the failure, so certbot's error output
+// tells the whole story, and returns err unchanged.
+func (l *acmeHookLog) fail(err error) error {
+	if !l.verbose {
+		for _, line := range l.lines {
+			fmt.Fprintln(os.Stderr, line)
+		}
+	}
+	l.lines = nil
+	return err
+}
+
 func cmdAcme(args parsedArgs) error {
 	action := ""
 	if len(args.Positionals) >= 1 {
@@ -87,6 +131,11 @@ func acmeHeaders() map[string]string {
 
 // acmeFailure reports an answer of the API that is not a success and returns exit 1.
 func acmeFailure(what string, resp map[string]any) error {
+	return panelFailure(what, resp, T("The token was refused. Create one with `cdnctl acme-token create` and save it with `cdnctl configure --token <token>` as the user certbot runs as."))
+}
+
+// panelFailure: "what: the panel's message (code)", exit 1; unauthorized replaces a 401's message.
+func panelFailure(what string, resp map[string]any, unauthorized string) error {
 	status, _ := resp["_http_status"].(int)
 	message := firstString(resp, "message", "error", "")
 	code, _ := resp["code"].(string)
@@ -94,7 +143,7 @@ func acmeFailure(what string, resp map[string]any) error {
 	case status == 0:
 		message = fmt.Sprintf(T("The panel could not be reached: %s"), message)
 	case status == http.StatusUnauthorized:
-		message = T("The token was refused. Create one with `cdnctl acme-token create` and save it with `cdnctl configure --token <token>` as the user certbot runs as.")
+		message = unauthorized
 	case message == "":
 		message = fmt.Sprintf("HTTP %d", status)
 	}
@@ -122,6 +171,7 @@ func acmeHookAuth(args parsedArgs) error {
 	if err != nil {
 		return err
 	}
+	log := newAcmeHookLog(args)
 	wait := acmeWaitDefault
 	if raw := option(args, "timeout", ""); raw != "" {
 		seconds, convErr := strconv.Atoi(raw)
@@ -138,7 +188,7 @@ func acmeHookAuth(args parsedArgs) error {
 	if !acmeSucceeded(resp) {
 		return acmeFailure(fmt.Sprintf(T("Could not publish %s"), fqdn), resp)
 	}
-	fmt.Fprintf(os.Stderr, T("Published %s in %s; waiting until every authoritative nameserver answers it (at most %d s).\n"), fqdn, firstString(resp, "zone", ""), int(wait/time.Second))
+	log.say(fmt.Sprintf(T("Published %s in %s; waiting until every authoritative nameserver answers it (at most %d s).\n"), fqdn, firstString(resp, "zone", ""), int(wait/time.Second)))
 
 	start := acmeNow()
 	deadline := start.Add(wait)
@@ -148,7 +198,7 @@ func acmeHookAuth(args parsedArgs) error {
 	for {
 		status, err := requestJSONWithHeaders(http.MethodGet, acmeTxtPath(account)+"/status"+query, nil, acmeHeaders())
 		if err != nil {
-			return err
+			return log.fail(err)
 		}
 		code, _ := status["_http_status"].(int)
 		pause := acmePollInterval
@@ -158,13 +208,15 @@ func acmeHookAuth(args parsedArgs) error {
 				pause = time.Duration(retry) * time.Second
 			}
 		case !acmeSucceeded(status):
-			return acmeFailure(fmt.Sprintf(T("Could not check %s"), fqdn), status)
+			return log.fail(acmeFailure(fmt.Sprintf(T("Could not check %s"), fqdn), status))
 		default:
 			if !warned {
 				warned = true
 				if list, ok := status["warnings"].([]any); ok {
 					for _, item := range list {
 						if w, ok := item.(map[string]any); ok {
+							// Always shown: a CAA record that keeps Let's Encrypt out fails the
+							// certificate even when every nameserver answers the value.
 							fmt.Fprintln(os.Stderr, T("Warning:")+" "+firstString(w, "message", "code", ""))
 						}
 					}
@@ -174,16 +226,16 @@ func acmeHookAuth(args parsedArgs) error {
 			counts := fmt.Sprintf("%d/%d", intOf(status["servers_ready"]), intOf(status["servers_total"]))
 			progress := fmt.Sprintf(T("%d of %d nameservers answer it (%d s)"), intOf(status["servers_ready"]), intOf(status["servers_total"]), int(acmeNow().Sub(start)/time.Second))
 			if ready {
-				fmt.Fprintln(os.Stderr, T("Ready:")+" "+progress+".")
+				log.say(T("Ready:") + " " + progress + ".")
 				return nil
 			}
 			if counts != last {
-				fmt.Fprintln(os.Stderr, "  "+progress)
+				log.say("  " + progress)
 				last = counts
 			}
 		}
 		if !acmeNow().Add(pause).Before(deadline) {
-			return errExitMessage(1, fmt.Sprintf(T("%s is not answered by every authoritative nameserver after %d s. The value stays published for two hours; run certbot again in a few minutes."), fqdn, int(wait/time.Second)))
+			return log.fail(errExitMessage(1, fmt.Sprintf(T("%s is not answered by every authoritative nameserver after %d s. The value stays published for two hours; run certbot again in a few minutes."), fqdn, int(wait/time.Second))))
 		}
 		acmeSleep(pause)
 	}
@@ -205,7 +257,7 @@ func acmeHookCleanup(args parsedArgs) error {
 	if !acmeSucceeded(resp) {
 		return acmeFailure(fmt.Sprintf(T("Could not remove %s (it is removed by itself within two hours)"), fqdn), resp)
 	}
-	fmt.Fprintf(os.Stderr, T("Removed %s.\n"), fqdn)
+	newAcmeHookLog(args).say(fmt.Sprintf(T("Removed %s.\n"), fqdn))
 	return nil
 }
 
@@ -310,7 +362,7 @@ func cmdAcmeToken(args parsedArgs) error {
 		fmt.Println()
 		fmt.Println(T("On the server that runs certbot, as the user certbot runs as (usually root):"))
 		fmt.Println("  cdnctl configure --endpoint " + readConfig().Endpoint + " --token " + token)
-		fmt.Println(T("Scope: only _acme-challenge records in this account's DNS zones."))
+		fmt.Println(T("Scope: only _acme-challenge records in this account's DNS zones, and this account's origin server certificates (`cdnctl cert list`, `cdnctl cert pull`)."))
 		return nil
 	case "list":
 		return printRequest(http.MethodGet, base, nil)

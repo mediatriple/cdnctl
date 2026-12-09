@@ -137,8 +137,9 @@ func acmeHook(step string) parsedArgs {
 	return acmeArgs([]string{"hook", step}, map[string]string{"account": acmeTestAccount})
 }
 
-// auth publishes the value certbot gave and returns only when every server answers it,
-// with the progress on stderr and nothing on stdout (certbot hands stdout to cleanup).
+// auth publishes the value certbot gave and returns only when every server answers it, with
+// nothing on stdout (certbot hands stdout to cleanup) and, on success, nothing on stderr either:
+// certbot shows any hook stderr under "ran with error output".
 func TestAcmeHookAuthPublishesAndWaitsUntilEveryServerAnswers(t *testing.T) {
 	api := newAcmeAPI(t, "user-token")
 	api.statuses = []string{acmeStatus(false, 0, 2), acmeStatus(false, 1, 2), acmeStatus(true, 2, 2)}
@@ -147,8 +148,8 @@ func TestAcmeHookAuthPublishesAndWaitsUntilEveryServerAnswers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hook auth: %v\n%s", err, stderr)
 	}
-	if stdout != "" {
-		t.Errorf("stdout must stay empty, got %q", stdout)
+	if stdout != "" || stderr != "" {
+		t.Errorf("a successful hook says nothing: stdout %q, stderr %q", stdout, stderr)
 	}
 	calls := api.calls()
 	if len(calls) != 4 {
@@ -164,9 +165,53 @@ func TestAcmeHookAuthPublishesAndWaitsUntilEveryServerAnswers(t *testing.T) {
 	if !strings.Contains(calls[1].Query, "fqdn=_acme-challenge.example.com") || !strings.Contains(calls[1].Query, "value="+acmeTestValue) {
 		t.Errorf("status query = %q", calls[1].Query)
 	}
-	for _, want := range []string{"Published _acme-challenge.example.com in example.com", "1 of 2 nameservers answer it (5 s)", "Ready: 2 of 2 nameservers answer it (10 s)."} {
+}
+
+// --verbose (or CDNCTL_ACME_VERBOSE=1) shows the progress as it happens, on stderr only.
+func TestAcmeHookAuthVerboseShowsTheProgress(t *testing.T) {
+	for _, how := range []string{"flag", "env"} {
+		t.Run(how, func(t *testing.T) {
+			api := newAcmeAPI(t, "user-token")
+			api.statuses = []string{acmeStatus(false, 0, 2), acmeStatus(false, 1, 2), acmeStatus(true, 2, 2)}
+			args := acmeHook("auth")
+			if how == "flag" {
+				args.Bools["verbose"] = true
+				args.Options["verbose"] = "true"
+			} else {
+				t.Setenv("CDNCTL_ACME_VERBOSE", "1")
+			}
+			stdout, stderr, err := captureOutput(t, func() error { return cmdAcme(args) })
+			if err != nil || stdout != "" {
+				t.Fatalf("err %v, stdout %q", err, stdout)
+			}
+			for _, want := range []string{"Published _acme-challenge.example.com in example.com", "1 of 2 nameservers answer it (5 s)", "Ready: 2 of 2 nameservers answer it (10 s)."} {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("stderr lacks %q:\n%s", want, stderr)
+				}
+			}
+		})
+	}
+}
+
+// A failure after some progress tells the whole story: the kept progress lines, then the panel's
+// message with its code (in the error the caller prints to stderr).
+func TestAcmeHookAuthFailureShowsTheProgressAndThePanelMessage(t *testing.T) {
+	api := newAcmeAPI(t, "user-token")
+	api.statuses = []string{acmeStatus(false, 1, 2), `{"status":"error","code":"zone_not_live","message":"The nameservers of example.com do not point to CDN.com.tr yet."}`}
+	api.statusCodes = []int{http.StatusOK, http.StatusForbidden}
+
+	stdout, stderr, err := captureOutput(t, func() error { return cmdAcme(acmeHook("auth")) })
+	if exitCode(err) != 1 || stdout != "" {
+		t.Fatalf("exit %d (%v), stdout %q", exitCode(err), err, stdout)
+	}
+	for _, want := range []string{"Published _acme-challenge.example.com", "1 of 2 nameservers answer it"} {
 		if !strings.Contains(stderr, want) {
 			t.Errorf("stderr lacks %q:\n%s", want, stderr)
+		}
+	}
+	for _, want := range []string{"Could not check _acme-challenge.example.com", "do not point to CDN.com.tr yet", "(zone_not_live)"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q: %v", want, err)
 		}
 	}
 }
@@ -264,8 +309,8 @@ func TestAcmeHookAuthGivesUpAtItsTimeout(t *testing.T) {
 	if polls := len(api.calls()) - 1; polls < 5 || polls > 7 {
 		t.Errorf("polled %d times in 30 s at a 5 s interval", polls)
 	}
-	if strings.Count(stderr, "1 of 2 nameservers") != 1 {
-		t.Errorf("an unchanged progress line is printed once:\n%s", stderr)
+	if strings.Count(stderr, "1 of 2 nameservers") != 1 || !strings.Contains(stderr, "Published _acme-challenge.example.com") {
+		t.Errorf("on a timeout the kept progress is shown, an unchanged line once:\n%s", stderr)
 	}
 
 	for _, bad := range []string{"0", "abc", "601"} {
@@ -283,7 +328,20 @@ func TestAcmeHookAuthWaitsOutTheRateLimitAndShowsWarnings(t *testing.T) {
 	api.statuses = []string{`{"status":"error","code":"rate_limited","retry_after":20}`, acmeStatus(false, 1, 2, caa), acmeStatus(true, 2, 2, caa)}
 	api.statusCodes = []int{http.StatusTooManyRequests}
 
-	_, stderr, err := captureOutput(t, func() error { return cmdAcme(acmeHook("auth")) })
+	_, quiet, err := captureOutput(t, func() error { return cmdAcme(acmeHook("auth")) })
+	if err != nil {
+		t.Fatalf("%v\n%s", err, quiet)
+	}
+	if strings.TrimSpace(quiet) != "Warning: The CAA records of example.com do not allow Let's Encrypt." {
+		t.Errorf("without --verbose only the CAA warning, once (Let's Encrypt refuses after the hook):\n%s", quiet)
+	}
+
+	api = newAcmeAPI(t, "user-token")
+	api.statuses = []string{`{"status":"error","code":"rate_limited","retry_after":20}`, acmeStatus(false, 1, 2, caa), acmeStatus(true, 2, 2, caa)}
+	api.statusCodes = []int{http.StatusTooManyRequests}
+	args := acmeHook("auth")
+	args.Bools["verbose"] = true
+	_, stderr, err := captureOutput(t, func() error { return cmdAcme(args) })
 	if err != nil {
 		t.Fatalf("%v\n%s", err, stderr)
 	}
@@ -331,9 +389,14 @@ func TestAcmeHookCleanupRemovesTheValue(t *testing.T) {
 		calls[0].Body["fqdn"] != "_acme-challenge.example.com" || calls[0].Body["value"] != acmeTestValue {
 		t.Fatalf("calls = %+v", calls)
 	}
-	if !strings.Contains(stderr, "Removed _acme-challenge.example.com.") {
-		t.Errorf("stderr = %q", stderr)
+	if stderr != "" {
+		t.Errorf("a successful cleanup says nothing, stderr = %q", stderr)
 	}
+	t.Setenv("CDNCTL_ACME_VERBOSE", "1")
+	if _, stderr, err := captureOutput(t, func() error { return cmdAcme(acmeHook("cleanup")) }); err != nil || !strings.Contains(stderr, "Removed _acme-challenge.example.com.") {
+		t.Errorf("verbose cleanup: %v, stderr = %q", err, stderr)
+	}
+	t.Setenv("CDNCTL_ACME_VERBOSE", "")
 
 	api.deleteCode = http.StatusInternalServerError
 	api.del = `{"message":"Server Error"}`
