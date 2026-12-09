@@ -377,9 +377,9 @@ func TestUsageDocumentsTheDeployWaitAndManifestAddons(t *testing.T) {
 	}
 }
 
-func TestVersionIs0410(t *testing.T) {
-	if version != "0.41.0" {
-		t.Fatalf("expected version 0.41.0, got %s", version)
+func TestVersionIs0411(t *testing.T) {
+	if version != "0.41.1" {
+		t.Fatalf("expected version 0.41.1, got %s", version)
 	}
 }
 
@@ -1486,5 +1486,74 @@ func TestHelpFlagNeverRunsTheCommand(t *testing.T) {
 		if err := run(argv); err != nil {
 			t.Fatalf("%v: help must print usage and return nil, got %v", argv, err)
 		}
+	}
+}
+
+// On Windows a running cdnctl.exe can be renamed but neither written nor
+// replaced; `cdnctl update` used to fall back to ~/.local/bin (off PATH) and
+// report success while the binary on PATH stayed old.
+func TestInstallBinaryRenamesTheRunningCopyAside(t *testing.T) {
+	saved := replaceRunningAside
+	replaceRunningAside = true
+	defer func() { replaceRunningAside = saved }()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cdnctl.exe")
+	if err := os.WriteFile(path, []byte("v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".old", []byte("v0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !canReplaceFile(path, true) {
+		t.Fatalf("a writable directory is enough to replace the running binary")
+	}
+
+	if err := installBinary(path, []byte("v2")); err != nil {
+		t.Fatalf("installBinary: %v", err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != "v2" {
+		t.Fatalf("installed binary = %q, want v2", got)
+	}
+	if got, _ := os.ReadFile(path + ".old"); string(got) != "v1" {
+		t.Fatalf("aside copy = %q, want the previous binary v1", got)
+	}
+
+	if err := installBinary(path, []byte("v3")); err != nil {
+		t.Fatalf("second installBinary: %v", err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != "v3" {
+		t.Fatalf("installed binary = %q, want v3", got)
+	}
+}
+
+// WinGet installs the same zip as the direct download, so the binary carries no
+// channel stamp; the path is what tells `cdnctl update` to leave it to winget.
+func TestWingetInstallIsRecognisedByItsPath(t *testing.T) {
+	for _, p := range []string{
+		`C:\Users\x\AppData\Local\Microsoft\WinGet\Links\cdnctl.exe`,
+		`C:\Users\x\AppData\Local\Microsoft\WinGet\Packages\MediaTriple.cdnctl_Microsoft.Winget.Source_8wekyb3d8bbwe\cdnctl-0.39.0-windows-amd64\cdnctl.exe`,
+		`C:\Program Files\WinGet\Packages\MediaTriple.cdnctl_Microsoft.Winget.Source_8wekyb3d8bbwe\cdnctl-0.39.0-windows-amd64\cdnctl.exe`,
+	} {
+		if !isWingetPath(p) {
+			t.Errorf("not recognised as WinGet: %s", p)
+		}
+	}
+	for _, p := range []string{
+		`C:\Users\x\AppData\Local\Programs\cdnctl\cdnctl.exe`,
+		`C:\tools\winget-helpers\cdnctl.exe`,
+		`/usr/local/bin/cdnctl`,
+	} {
+		if isWingetPath(p) {
+			t.Errorf("wrongly recognised as WinGet: %s", p)
+		}
+	}
+
+	cmd, runnable := packageUpgradeCommand("winget")
+	if strings.Join(cmd, " ") != "winget upgrade --id MediaTriple.cdnctl -e" || runnable {
+		t.Fatalf("winget upgrade command = %q runnable=%v; want it reported, not run (the running exe is locked)", cmd, runnable)
+	}
+	if !strings.Contains(packageUpdateHint("winget"), "winget upgrade cdnctl") {
+		t.Fatalf("hint: %s", packageUpdateHint("winget"))
 	}
 }

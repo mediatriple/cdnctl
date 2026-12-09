@@ -24,7 +24,7 @@ import (
 	"time"
 )
 
-var version = "0.41.0"
+var version = "0.41.1"
 
 // installChannel records how this binary was distributed. Direct downloads and
 // `go install` builds keep the default and may self-update; builds packaged for
@@ -737,8 +737,8 @@ func cmdUpdate(args parsedArgs) error {
 	// mean update: where it can be done without privilege escalation (Homebrew)
 	// we run it, and everywhere else we report the exact command plus the
 	// version gap, so nobody has to guess whether they are behind.
-	if installChannel != "direct" {
-		return updateViaPackageManager(installChannel, target.Version, cmp, args.Bools["yes"])
+	if channel := effectiveInstallChannel(); channel != "direct" {
+		return updateViaPackageManager(channel, target.Version, cmp, args.Bools["yes"])
 	}
 
 	if cmp == 0 {
@@ -901,6 +901,10 @@ func packageUpgradeCommand(channel string) (cmd []string, runnable bool) {
 		return []string{"sudo", "dnf", "upgrade", "cdnctl"}, false
 	case "docker":
 		return []string{"docker", "pull", "cdncomtr/cdnctl:latest"}, false
+	case "winget":
+		// Reported, not run: winget replaces the package folder, and the very
+		// cdnctl.exe asking for it runs from there and is locked until it exits.
+		return []string{"winget", "upgrade", "--id", wingetPackageID, "-e"}, false
 	}
 	return nil, false
 }
@@ -987,8 +991,43 @@ func channelLabel(channel string) string {
 		return "an .rpm package"
 	case "docker":
 		return "Docker"
+	case "winget":
+		return "WinGet"
 	}
 	return channel
+}
+
+// wingetPackageID is cdnctl's identifier in microsoft/winget-pkgs.
+const wingetPackageID = "MediaTriple.cdnctl"
+
+// effectiveInstallChannel is installChannel, except that a WinGet install is
+// recognised by where it lives. WinGet ships the same zip as the direct
+// download, so that binary carries no stamp; but it runs from
+// ...\WinGet\Packages\<id>\ (through the ...\WinGet\Links\cdnctl.exe symlink)
+// and winget keeps its own record of the installed version. Replacing the exe
+// behind winget's back would leave `winget list` and `winget upgrade` wrong.
+func effectiveInstallChannel() string {
+	if installChannel != "direct" || runtime.GOOS != "windows" {
+		return installChannel
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return installChannel
+	}
+	if isWingetPath(exe) {
+		return "winget"
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil && isWingetPath(resolved) {
+		return "winget"
+	}
+	return installChannel
+}
+
+// isWingetPath: per-user installs land in %LOCALAPPDATA%\Microsoft\WinGet,
+// machine-wide ones in %ProgramFiles%\WinGet.
+func isWingetPath(path string) bool {
+	p := strings.ToLower(strings.ReplaceAll(path, "/", `\`))
+	return strings.Contains(p, `\winget\packages\`) || strings.Contains(p, `\winget\links\`)
 }
 
 // packageUpdateHint tells the operator which command actually upgrades a
@@ -1001,6 +1040,8 @@ func packageUpdateHint(channel string) string {
 		return "This cdnctl was installed from a .deb package. Update it with: sudo apt-get update && sudo apt-get install --only-upgrade cdnctl"
 	case "rpm":
 		return "This cdnctl was installed from an .rpm package. Update it with: sudo dnf upgrade cdnctl"
+	case "winget":
+		return "This cdnctl was installed with WinGet. Update it with: winget upgrade cdnctl"
 	default:
 		return fmt.Sprintf("This cdnctl was installed via %s; use that package manager to upgrade it.", channel)
 	}
@@ -1014,10 +1055,33 @@ func updateInstallPath(requestedBinDir string) string {
 	if requestedBinDir != "" {
 		return filepath.Join(requestedBinDir, name)
 	}
-	if current, err := os.Executable(); err == nil && current != "" && canWriteFile(current) {
+	if current, err := os.Executable(); err == nil && current != "" && canReplaceFile(current, replaceRunningAside) {
 		return current
 	}
 	return filepath.Join(homeDir(), ".local", "bin", name)
+}
+
+// replaceRunningAside: Windows locks a running .exe against writes (so the
+// canWriteFile probe fails on the very binary being updated, and the update
+// used to land in ~/.local/bin, off PATH, while reporting success) and against
+// being replaced, but it does allow renaming it. So there the running binary
+// is renamed to <name>.old and the new one takes its place.
+var replaceRunningAside = runtime.GOOS == "windows"
+
+// canReplaceFile: where the running binary is renamed aside, a writable
+// directory is what the update needs; elsewhere the file itself.
+func canReplaceFile(path string, aside bool) bool {
+	if !aside {
+		return canWriteFile(path)
+	}
+	probe, err := os.CreateTemp(filepath.Dir(path), ".cdnctl-probe-*")
+	if err != nil {
+		return false
+	}
+	name := probe.Name()
+	_ = probe.Close()
+	_ = os.Remove(name)
+	return true
 }
 
 func canWriteFile(path string) bool {
@@ -1051,7 +1115,26 @@ func installBinary(path string, binary []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, path)
+	if !replaceRunningAside {
+		return os.Rename(tmpPath, path)
+	}
+	// The copy left aside by the previous update has exited by now.
+	old := path + ".old"
+	_ = os.Remove(old)
+	if _, err := os.Stat(path); err == nil {
+		if _, err := os.Stat(old); err == nil {
+			// Still there (in use?): pick a fresh name rather than fail.
+			old = fmt.Sprintf("%s.old-%d", path, time.Now().UnixNano())
+		}
+		if err := os.Rename(path, old); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Rename(old, path)
+		return err
+	}
+	return nil
 }
 
 func checksumForArchive(checksums, archiveName string) (string, error) {
