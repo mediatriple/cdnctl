@@ -165,7 +165,10 @@ func makeSourceArchive(dir, dockerfile string) (string, int64, error) {
 
 func cmdDeploy(args parsedArgs) error {
 	dir := option(args, "dir", ".")
-	account := requiredAccount(args)
+	account, err := requiredAccount(args)
+	if err != nil {
+		return err
+	}
 	project := detectProject(dir)
 	// Precedence: an explicit flag, then cdnctl.yaml, then detection. The
 	// manifest calls itself the file "cdnctl deploy reads" and deploy did not
@@ -212,6 +215,11 @@ func cmdDeploy(args parsedArgs) error {
 	matchedByName := false
 	if appUUID == "" {
 		appUUID = readManifestValue(dir, "app")
+		if appUUID != "" {
+			if err := checkResourceID("cdnctl.yaml app", appUUID); err != nil {
+				return err
+			}
+		}
 	}
 	if appUUID == "" {
 		appUUID = findAppByName(account, name)
@@ -409,18 +417,19 @@ func cmdDeploy(args parsedArgs) error {
 	return nil
 }
 
-func requiredAccount(args parsedArgs) string {
+func requiredAccount(args parsedArgs) (string, error) {
 	if acct := option(args, "account", ""); acct != "" {
-		return acct
+		return acct, checkAccountID(acct)
 	}
 	cfg := readConfig()
 	if cfg.Account != "" {
+		if err := checkAccountID(cfg.Account); err != nil {
+			return "", err
+		}
 		fmt.Printf(T("(saved account: %s)\n"), cfg.Account)
-		return cfg.Account
+		return cfg.Account, nil
 	}
-	fmt.Fprintln(os.Stderr, "--account gerekli (ya da: cdnctl accounts use <uuid>)")
-	os.Exit(2)
-	return ""
+	return "", errExitMessage(2, "--account gerekli (ya da: cdnctl accounts use <uuid>)")
 }
 
 func findAppByName(account, name string) string {

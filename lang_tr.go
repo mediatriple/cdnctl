@@ -294,4 +294,6 @@ var messagesTR = map[string]string{
 	"# Run as root (or the user that may write the directory and reload your web server). First, once, save an ACME token there; create it with `cdnctl acme-token create`:": "# root olarak çalıştırın (ya da dizine yazabilen ve web sunucunuzu yeniden yükleyebilen kullanıcıyla). Önce, bir kez, orada bir ACME tokenı kaydedin; tokenı `cdnctl acme-token create` ile oluşturun:",
 	"# Fetch the certificate once now:": "# Sertifikayı şimdi bir kez alın:",
 	"# Then add this line to that user's crontab (crontab -e). It runs once a day and writes and reloads only when the certificate has been renewed:": "# Ardından bu satırı o kullanıcının crontab'ına ekleyin (crontab -e). Günde bir kez çalışır; yalnız sertifika yenilendiğinde yazar ve yeniden yükler:",
+	"%s is not an account UUID. `cdnctl accounts ls` lists your accounts. Nothing was sent.": "%s bir hesap UUID'si değil. `cdnctl accounts ls` hesaplarınızı listeler. Hiçbir istek gönderilmedi.",
+	"%s: %s is not an ID. Nothing was sent.": "%s: %s bir kimlik değil. Hiçbir istek gönderilmedi.",
 }

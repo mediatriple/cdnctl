@@ -18,7 +18,10 @@ func cmdDeployToken(args parsedArgs) error {
 	if len(args.Positionals) >= 1 {
 		action = args.Positionals[0]
 	}
-	account := requiredAccount(args)
+	account, err := requiredAccount(args)
+	if err != nil {
+		return err
+	}
 
 	switch action {
 	case "create":

@@ -143,12 +143,15 @@ func captureStdout(run func() error) (string, error) {
 }
 
 func mcpAccount(a mcpArgs) (string, *rpcError) {
-	if a.Account != "" {
-		return a.Account, nil
+	account := a.Account
+	if account == "" {
+		account = readConfig().Account
 	}
-	cfg := readConfig()
-	if cfg.Account != "" {
-		return cfg.Account, nil
+	if account != "" {
+		if !accountIDPattern.MatchString(account) {
+			return "", &rpcError{Code: -32602, Message: "account must be an account's UUID. Nothing was sent."}
+		}
+		return account, nil
 	}
 	return "", &rpcError{Code: -32602, Message: "account is required (or save one: cdnctl accounts use <uuid>)"}
 }
@@ -222,6 +225,9 @@ func mcpCallTool(name string, a mcpArgs) (any, *rpcError) {
 		}
 		if a.App == "" {
 			return nil, &rpcError{Code: -32602, Message: "app (uuid) is required"}
+		}
+		if !resourceIDPattern.MatchString(a.App) {
+			return nil, &rpcError{Code: -32602, Message: "app must be an app's UUID (apps_list shows them). Nothing was sent."}
 		}
 		resp, err := requestJSON(http.MethodGet, fmt.Sprintf("accounts/%s/platform/container/apps/%s", account, a.App), nil)
 		if err != nil {

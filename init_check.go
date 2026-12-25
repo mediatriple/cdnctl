@@ -1617,7 +1617,7 @@ func checkEntitlement() entitlementState {
 // the selected account.
 func accountEntitlement() (string, int, bool) {
 	cfg := readConfig()
-	if cfg.Account == "" {
+	if !accountIDPattern.MatchString(cfg.Account) {
 		return "", 0, false
 	}
 	resp, err := requestJSON(http.MethodGet, "accounts/"+cfg.Account+"/platform/container/preflight", nil)
@@ -1650,7 +1650,7 @@ func accountEntitlement() (string, int, bool) {
 // platform, so it answers 200 for an account that cannot deploy at all.
 func containerPlatformActive() (bool, string) {
 	cfg := readConfig()
-	if cfg.Account == "" {
+	if !accountIDPattern.MatchString(cfg.Account) {
 		return false, ""
 	}
 	resp, err := requestJSON(http.MethodGet, "accounts/"+cfg.Account+"/platform", nil)
@@ -1684,6 +1684,9 @@ func activateContainerPlatform() (string, error) {
 	cfg := readConfig()
 	if cfg.Account == "" {
 		return "", fmt.Errorf(T("no account selected"))
+	}
+	if err := checkAccountID(cfg.Account); err != nil {
+		return "", err
 	}
 	resp, err := requestJSON(http.MethodPost, "accounts/"+cfg.Account+"/platform/enable-apps", map[string]any{})
 	if err != nil {

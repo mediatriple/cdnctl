@@ -24,7 +24,7 @@ import (
 	"time"
 )
 
-var version = "0.41.1"
+var version = "0.41.2"
 
 // installChannel records how this binary was distributed. Direct downloads and
 // `go install` builds keep the default and may self-update; builds packaged for
@@ -102,6 +102,9 @@ func run(args []string) error {
 		if err := checkFlags(command, checked); err != nil {
 			return err
 		}
+	}
+	if err := checkIDFlags(command, checked); err != nil {
+		return err
 	}
 	maybeAskLanguageOnce(command, parsed)
 
@@ -1264,6 +1267,9 @@ func cmdAccounts(args parsedArgs) error {
 	case "use":
 		if len(args.Positionals) < 2 || args.Positionals[1] == "" {
 			return fmt.Errorf("usage: cdnctl accounts use <uuid>")
+		}
+		if err := checkAccountID(args.Positionals[1]); err != nil {
+			return err
 		}
 		cfg := readConfig()
 		cfg.Account = args.Positionals[1]
@@ -2582,9 +2588,12 @@ func runStty(tty *os.File, arg string) error {
 // exit that would abort tests).
 func resolveAccountE(args parsedArgs) (string, error) {
 	if value := option(args, "account", ""); value != "" && value != "true" {
-		return value, nil
+		return value, checkAccountID(value)
 	}
 	if account := readConfig().Account; account != "" {
+		if err := checkAccountID(account); err != nil {
+			return "", err
+		}
 		fmt.Fprintf(os.Stderr, "(using saved account %s)\n", account)
 		return account, nil
 	}

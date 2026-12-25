@@ -292,4 +292,6 @@ var messagesFA = map[string]string{
 	"# Run as root (or the user that may write the directory and reload your web server). First, once, save an ACME token there; create it with `cdnctl acme-token create`:": "# با root اجرا کنید (یا با کاربری که می‌تواند در پوشه بنویسد و وب‌سرور را بارگذاری مجدد کند). ابتدا، یک بار، یک توکن ACME آنجا ذخیره کنید؛ آن را با `cdnctl acme-token create` بسازید:",
 	"# Fetch the certificate once now:": "# اکنون یک بار گواهی را دریافت کنید:",
 	"# Then add this line to that user's crontab (crontab -e). It runs once a day and writes and reloads only when the certificate has been renewed:": "# سپس این خط را به crontab همان کاربر اضافه کنید (crontab -e). روزی یک بار اجرا می‌شود و فقط وقتی گواهی تمدید شده باشد می‌نویسد و بارگذاری مجدد می‌کند:",
+	"%s is not an account UUID. `cdnctl accounts ls` lists your accounts. Nothing was sent.": "%s یک UUID حساب نیست. `cdnctl accounts ls` حساب‌های شما را نشان می‌دهد. چیزی ارسال نشد.",
+	"%s: %s is not an ID. Nothing was sent.": "%s: مقدار %s یک شناسه نیست. چیزی ارسال نشد.",
 }
