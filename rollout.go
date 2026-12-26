@@ -513,6 +513,9 @@ func deployAndReport(account, appUUID string, timeoutSeconds int, jsonOut bool) 
 		if jsonOut && queued != nil {
 			// Nothing was queued to wait for: the refusal is the object.
 			_ = printJSON(refusedJSON(queued))
+			if sessionEnded(queued) {
+				return answeredRefusal(queued)
+			}
 			return errExit(1)
 		}
 		return err

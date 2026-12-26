@@ -37,7 +37,7 @@ import (
 )
 
 // certSwitches never take the next word as their value (parseArgsWithSwitches).
-var certSwitches = map[string]bool{"wildcard": true, "json": true, "print_cron": true}
+var certSwitches = map[string]bool{"wildcard": true, "json": true, "print_cron": true, "yes": true}
 
 const (
 	certFullchainFile = "fullchain.pem"
@@ -48,6 +48,7 @@ const (
 )
 
 func cmdCert(args parsedArgs) error {
+	bothJSONForms(args)
 	action := ""
 	if len(args.Positionals) >= 1 {
 		action = args.Positionals[0]
@@ -62,9 +63,160 @@ func cmdCert(args parsedArgs) error {
 			return certPrintCron(args)
 		}
 		return certPull(args)
+	case "show":
+		return certShow(args)
+	case "renew":
+		return certRenew(args)
+	case "delete":
+		return certDelete(args)
+	}
+	if len(args.Positionals) > 0 {
+		return commandUsage("cert", args)
 	}
 	fmt.Fprintln(os.Stderr, T("usage: cdnctl cert list|create|pull (see cdnctl --help)"))
+	fmt.Fprintln(os.Stderr, "       cdnctl cert show|renew|delete (--domain <name> | --id <id>)")
 	return errExit(2)
+}
+
+func init() {
+	addFlags("cert", "yes")
+}
+
+// certPick reads which certificate show, renew and delete are about: --id, or
+// --domain resolved through the list (certFindByDomain).
+func certPick(args parsedArgs) (string, int, error) {
+	rawDomain := option(args, "domain", "")
+	rawID := option(args, "id", "")
+	if (rawDomain == "") == (rawID == "") {
+		return "", 0, errExitMessage(2, T("Name the certificate with --domain <name> or --id <id> (one of them)."))
+	}
+	id := 0
+	domain := ""
+	if rawDomain != "" {
+		if domain = certDomain(args); domain == "" {
+			return "", 0, errExitMessage(2, T("--domain is required: the domain the certificate is for, e.g. --domain example.com"))
+		}
+	} else {
+		var err error
+		if id, err = strconv.Atoi(rawID); err != nil || id < 1 {
+			return "", 0, errExitMessage(2, T("--id must be a certificate number (see cdnctl cert list)."))
+		}
+	}
+	account, err := acmeAccount(args)
+	if err != nil {
+		return "", 0, err
+	}
+	if id == 0 {
+		if id, err = certFindByDomain(account, domain); err != nil {
+			return "", 0, err
+		}
+	}
+	return account, id, nil
+}
+
+// certPrintOne prints one certificate as the lines a person reads.
+func certPrintOne(c map[string]any) {
+	days := "-"
+	if c["days_left"] != nil {
+		days = strconv.Itoa(intOf(c["days_left"]))
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	for _, row := range [][2]string{
+		{T("ID"), strconv.Itoa(intOf(c["id"]))},
+		{T("NAMES"), terminalSafe(strings.Join(certNames(c), ", "))},
+		{T("STATUS"), terminalSafe(firstString(c, "status", "-"))},
+		{T("NOT AFTER"), certDate(c["not_after"], "2006-01-02 15:04")},
+		{T("DAYS LEFT"), days},
+		{T("RENEWS FROM"), certDate(c["renews_from"], "2006-01-02")},
+		{T("NEXT ATTEMPT"), certDate(c["next_attempt_at"], "2006-01-02 15:04")},
+		{T("LAST DOWNLOAD"), certDate(c["last_downloaded_at"], "2006-01-02 15:04")},
+		{T("FINGERPRINT"), terminalSafe(firstString(c, "fingerprint_sha256", "-"))},
+	} {
+		fmt.Fprintln(w, row[0]+"\t"+row[1])
+	}
+	_ = w.Flush()
+	if last, ok := c["last_error"].(map[string]any); ok {
+		message := firstString(last, "message", "")
+		if code := firstString(last, "code", ""); code != "" {
+			message += " (" + code + ")"
+		}
+		fmt.Printf(T("Certificate %d: %s\n"), intOf(c["id"]), terminalSafe(strings.TrimSpace(message)))
+	}
+}
+
+// certShow is `cdnctl cert show`: GET /api/accounts/{uuid}/origin-certs/{id}.
+func certShow(args parsedArgs) error {
+	account, id, err := certPick(args)
+	if err != nil {
+		return err
+	}
+	resp, err := requestJSONWithHeaders(http.MethodGet, fmt.Sprintf("%s/%d", certBase(account), id), nil, acmeHeaders())
+	if err != nil {
+		return err
+	}
+	if !acmeSucceeded(resp) {
+		return certFailure(fmt.Sprintf(T("Could not read certificate %d"), id), resp)
+	}
+	if args.Bools["json"] {
+		delete(resp, "_http_status")
+		return printJSON(resp)
+	}
+	cert, _ := resp["certificate"].(map[string]any)
+	certPrintOne(cert)
+	return nil
+}
+
+// certRenew is `cdnctl cert renew`: POST .../origin-certs/{id}/renew. The API
+// issues again a certificate that failed or is inside its renewal window, and
+// refuses one that is not due (409 renewal_not_due).
+func certRenew(args parsedArgs) error {
+	account, id, err := certPick(args)
+	if err != nil {
+		return err
+	}
+	resp, err := requestJSONWithHeaders(http.MethodPost, fmt.Sprintf("%s/%d/renew", certBase(account), id), map[string]any{}, acmeHeaders())
+	if err != nil {
+		return err
+	}
+	if !acmeSucceeded(resp) {
+		return certFailure(fmt.Sprintf(T("Certificate %d was not renewed"), id), resp)
+	}
+	if args.Bools["json"] {
+		delete(resp, "_http_status")
+		return printJSON(resp)
+	}
+	fmt.Printf(T("Certificate %d is being issued again.")+"\n", id)
+	fmt.Println(T("Follow its status with `cdnctl cert list`; the daily `cdnctl cert pull` on your server fetches the new one."))
+	return nil
+}
+
+// certDelete is `cdnctl cert delete`: DELETE .../origin-certs/{id}. The route
+// is not on the certificate token's surface, so that token is told to sign in
+// before anything is sent.
+func certDelete(args parsedArgs) error {
+	if err := requireYes(args, T("delete an origin server certificate")); err != nil {
+		return err
+	}
+	if strings.HasPrefix(readConfig().Token, acmeTokenPrefix) {
+		return errExitMessage(2, T("Deleting a certificate needs a login session: a certificate token (cdnctl_acme_...) can list, create, renew and download, not delete. Sign in with `cdnctl login` and run it again."))
+	}
+	account, id, err := certPick(args)
+	if err != nil {
+		return err
+	}
+	resp, err := requestJSONWithHeaders(http.MethodDelete, fmt.Sprintf("%s/%d", certBase(account), id), nil, acmeHeaders())
+	if err != nil {
+		return err
+	}
+	if !acmeSucceeded(resp) {
+		return certFailure(fmt.Sprintf(T("Certificate %d was not deleted"), id), resp)
+	}
+	if args.Bools["json"] {
+		delete(resp, "_http_status")
+		return printJSON(resp)
+	}
+	fmt.Printf(T("Certificate %d deleted. It is no longer renewed; the files a server already has stay as they are until they expire.")+"\n", id)
+	return nil
 }
 
 func certBase(account string) string {

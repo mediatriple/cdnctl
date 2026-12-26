@@ -24,7 +24,7 @@ import (
 	"time"
 )
 
-var version = "0.41.2"
+var version = "0.42.0"
 
 // installChannel records how this binary was distributed. Direct downloads and
 // `go install` builds keep the default and may self-update; builds packaged for
@@ -69,8 +69,12 @@ func run(args []string) error {
 		return errExit(2)
 	}
 	if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-		usage(os.Stdout)
-		return nil
+		// `cdnctl help <command>` goes on to a registered help command when
+		// there is one (registry.go); everything else prints the banner.
+		if _, registered := topCommands["help"]; !(registered && args[0] == "help" && len(args) > 1) {
+			usage(os.Stdout)
+			return nil
+		}
 	}
 	if args[0] == "--version" || args[0] == "version" {
 		fmt.Printf("cdnctl %s\n", version)
@@ -82,7 +86,7 @@ func run(args []string) error {
 	// "cdnctl deploy --help" used to deploy the current folder to the saved account:
 	// --help was just an unknown flag. Asking for help never runs a command.
 	if _, help := parsed.Options["help"]; help || containsString(parsed.Positionals, "-h") {
-		usage(os.Stdout)
+		printCommandHelp(command, parsed)
 		return nil
 	}
 	// --lang applies to every command, so it is read before dispatch.
@@ -95,6 +99,15 @@ func run(args []string) error {
 		checked = parseArgsWithSwitches(args[1:], wafSwitches) // its switches never take a value
 	} else if command == "cert" {
 		checked = parseArgsWithSwitches(args[1:], certSwitches)
+	} else if switches, ok := commandSwitches[command]; ok {
+		// Switches registered for this command (registry.go): parsed once more so
+		// that none of them takes the next word, and the command gets that parse.
+		checked = parseArgsWithSwitches(args[1:], switches)
+		if containsString(checked.Positionals, "-h") {
+			printCommandHelp(command, checked)
+			return nil
+		}
+		parsed = checked
 	}
 	// waf exempt and waf exclusions already refuse unknown options with their own usage.
 	ownCheck := command == "waf" && len(checked.Positionals) > 0 && (checked.Positionals[0] == "exempt" || checked.Positionals[0] == "exclusions")
@@ -103,11 +116,14 @@ func run(args []string) error {
 			return err
 		}
 	}
-	if err := checkIDFlags(command, checked); err != nil {
-		return err
-	}
 	maybeAskLanguageOnce(command, parsed)
+	return runChecked(command, checked, func(parsedArgs) error { return dispatch(command, args, parsed) })
+}
 
+// dispatch hands a checked command line to its command. args is the whole line,
+// for the commands that parse their own flags.
+func dispatch(command string, args []string, parsed parsedArgs) error {
+	bothJSONForms(parsed)
 	switch command {
 	case "configure":
 		return cmdConfigure(parsed)
@@ -161,6 +177,10 @@ func run(args []string) error {
 	case "cert":
 		return cmdCert(parseArgsWithSwitches(args[1:], certSwitches))
 	default:
+		// A command that lives in its own file (registry.go).
+		if registered, ok := topCommands[command]; ok {
+			return registered(parsed)
+		}
 		// Naming the command matters: printing the bare usage banner looks
 		// identical to "that command does not exist", which is how someone on
 		// an old build reads a missing `init`.
@@ -174,14 +194,25 @@ func run(args []string) error {
 func usage(w io.Writer) {
 	fmt.Fprintf(w, `cdnctl %s
 
-Usage:
+Usage: cdnctl <command> [flags]. One command's lines only: cdnctl help <command>
+
+Sign in and setup:
   cdnctl login                      (default — browser sign-in: reuses your session, registration
                                      included; the account approves this terminal, no password typed here)
   cdnctl login --password-login     (email+password instead; also used automatically when there is no
                                      terminal, e.g. CI. Non-interactive: --email <email> --password <password>)
+  cdnctl login --email <email> --password <password> --code <code>
+                                    (an account with two-factor sign-in: the six digits from the
+                                     authenticator app, or a recovery code. At a terminal the code is
+                                     asked for when it is needed; without one, exit 1 names --code)
   cdnctl whoami                     (show endpoint, logged-in user, and selected account; alias: status)
   cdnctl version                    (print the installed version; alias: --version)
-  cdnctl logout                     (forget the saved token, default account, and email; keeps the endpoint)
+  cdnctl logout [--local]           (end the session on the server, then forget the saved token, default
+                                     account, and email; keeps the endpoint. The saved token is forgotten
+                                     even when the server cannot be reached: the exit code is then 1 and
+                                     the message says so. --local does not ask the server at all)
+  cdnctl sessions list [--format table|json]
+                                    (the terminal sign-ins that still work, and which one is in use)
   cdnctl update --check
   cdnctl update [--yes] [--version 0.1.2] [--bin-dir "$HOME/.local/bin"] [--allow-downgrade]
                 (Homebrew/apt/rpm installs: reports the version gap and the upgrade
@@ -190,35 +221,87 @@ Usage:
   cdnctl configure --endpoint https://cdn.com.tr --token <token>
   cdnctl configure --lang tr|en|es|fr|ru|ar|fa
                 (language of explanations; commands and flags never change)
+  cdnctl help <command> [<subcommand>]
+                (only that command's lines of this text, for example: cdnctl help container git)
+
+Accounts, packages and team:
   cdnctl accounts list              (full JSON for every account)
   cdnctl accounts ls                (compact list: uuid, domain, type)
   cdnctl accounts use <uuid>        (save a default account; --account is optional afterwards)
   cdnctl accounts current           (show the saved default account)
   cdnctl accounts clear             (forget the saved default account)
-  cdnctl cp [-r] <localpath> [<account_uuid>:]<remotepath> [--force]
-  cdnctl cp [-r] [<account_uuid>]:<remotepath> <localpath> [--force]
-                (download; ":path" uses the default account; a single file up to 10 MB;
-                 with -r a remote folder's contents land in <localpath>)
-                (-r moves a folder as one archive in either direction, checked end
-                 to end, no 10 MB limit; --force replaces files that exist and differ)
-  cdnctl sync <src> <dst> [--account <uuid>] [--delete] [--max-delete N] [--dry-run] [-c|--checksum]
-  cdnctl sync ... [--exclude PATTERN ...] [--modify-window N]
-                (like rsync, one direction per run: exactly one side is remote
-                 (<account_uuid>:path or :path); the CONTENTS of <src> go into <dst>;
-                 only new and changed files move (size + mtime, or SHA-256 with -c);
-                 --delete removes what <src> lacks — refused for an empty <src> or
-                 above --max-delete, skipped when anything failed; symlinks are
-                 never copied or deleted; --dry-run prints the plan and changes nothing)
-  cdnctl files put [--account <uuid>] --file <local> --target-path <path> [--force]
-  cdnctl files ls [--account <uuid>] [--path <path>]
-  cdnctl files rm [--account <uuid>] --path <path> --yes
-  cdnctl files mkdir [--account <uuid>] --path <path>
-  cdnctl files get [--account <uuid>] --path <path> [--out <local>] [--force]
-  cdnctl push files upload|list|remove …   (the same file commands under the name the
-                 panel and the guides use for this flow: Push CDN)
+  cdnctl accounts show [<uuid>] [--account <uuid>] [--format table|json]
+                (one account: UUID, name, type, active or paused, package, CNAME target)
+  cdnctl accounts create --package <PAID_PACKAGE_ID> --type pull --domain example.com --origin origin.example.com [--lets-encrypt] [--format table|json]
+  cdnctl accounts create --package <PAID_PACKAGE_ID> --type push|container [--name "Shop"] [--format table|json]
+                (a new account on a paid package that has no account yet: cdnctl packages
+                 list --owned shows the IDs. pull: a CDN in front of your own server; the
+                 answer names the CNAME target and the TXT value that proves the domain.
+                 push: file storage served by the CDN. container: container apps.
+                 The account is activated; exit 1 when it could not be)
+  cdnctl accounts rename [<uuid>] [--account <uuid>] [--name "New name"] [--domain example.com --yes] [--format table|json]
+                (--name: the name shown in the lists; --domain changes the account's
+                 domain name and needs --yes. The configuration is published again)
+  cdnctl accounts pause [<uuid>] [--account <uuid>] --yes [--format table|json]
+  cdnctl accounts resume [<uuid>] [--account <uuid>] [--format table|json]
+                (pause removes the account's configuration from the CDN: its domains are
+                 no longer served through it, nothing is deleted. resume publishes it again)
+  cdnctl accounts attach-package [<uuid>] [--account <uuid>] --package <PAID_PACKAGE_ID> --yes [--format table|json]
+                (moves the account to another paid package that has no account yet)
+  cdnctl accounts delete --account <uuid> --confirmation <account_name> --yes [--format table|json]
+  cdnctl accounts cancel-deletion [<uuid>] [--account <uuid>] [--format table|json]
+                (delete asks for the deletion of the account and everything on it; it
+                 happens after a waiting period, and the answer says when. --confirmation
+                 is the account's name as accounts show prints it; the saved default
+                 account is never used. cancel-deletion takes the request back in time)
+  cdnctl packages list [--owned] [--format table|json]
+                (paid packages not yet attached to an account; the ID column is
+                 what the guides call PAID_PACKAGE_ID)
+  cdnctl team list [--format table|json]
+  cdnctl team roles [--format table|json]
+  cdnctl team add --email <email> --name <name> --surname <surname> --phone <phone> [--role <role>]... [--password-stdin] [--format table|json]
+  cdnctl team update <email|member_uuid> [--name <name>] [--surname <surname>] [--phone <phone>] [--email <new_email>] [--role <role>]... [--set-password | --password-stdin] [--format table|json]
+  cdnctl team rm <email|member_uuid> --yes [--format table|json]
+                (the people who sign in to the panel under your user, and their roles; only
+                 the owner changes the team. add: the password is asked for twice at the
+                 terminal, or read from stdin with --password-stdin; it is never a flag and
+                 never printed. update changes only what is named; without --role the
+                 roles stay. A member without a role can only look. rm ends the sign-in)
+
+Deploy an app from a folder:
+  cdnctl init [--dir .] [--json] [--dry-run] [--method auto|git|compose|source] [--no-agent-bridge] [--wait]
+                (detects the stack and local AI agents, writes deploy notes to
+                 AGENTS.md/CLAUDE.md, writes cdnctl.yaml and, for a stack it knows
+                 (node, python, go, php, static site in . or public/ dist/ site/ www/),
+                 a Dockerfile when there is none; with no package it prints the purchase
+                 URL — payment finishes in the browser and a rerun resumes)
+                (--wait: when the package is missing, prints the purchase URL and resumes
+                 by itself once payment completes — polls every 15 s for 30 min)
+  cdnctl check [--dir .] [--json]
+                (local report card BEFORE deploy: localhost bind, secrets in code, SQLite,
+                 missing healthcheck (code and nginx/Apache/Caddy configs)... exit 1 on
+                 errors — nothing leaves your machine)
+  cdnctl deploy [--dir .] [--account <uuid>] [--name <app>] [--dockerfile Dockerfile] [--app <app_uuid>] [--skip-checks] [--healthcheck /health | --no-healthcheck | --healthcheck-type http|tcp|none]
+                (new app with no /health route: asks; without a terminal, one of the health flags is required)
+                (add-ons declared under "addons:" in cdnctl.yaml — postgres, redis, mysql,
+                 nats, each with optional env_prefix, plan, storage_mb (mysql: url_scheme) —
+                 are enabled and ready BEFORE a new app's first deploy; on an existing app
+                 a declared add-on that is missing is enabled, one that exists is left as
+                 it is, and nothing is ever disabled or deleted for being absent from the file)
+                (archives the folder, uploads it, builds it on the platform with Kaniko
+                 and moves the app to the new image — creating and exposing it first if
+                 there is none; no git and no registry needed)
+  cdnctl deploy-token create [--account <uuid>] [--name "agent"]   (plain text shown ONCE)
+  cdnctl deploy-token list [--account <uuid>]
+  cdnctl deploy-token revoke --id <token_id> [--account <uuid>]
+                (deploy-only scope: source upload/build + app lifecycle; created from a
+                 cdnctl login session. Hand it to an agent: cdnctl configure --token cdnctl_...
+                 — it can never reach the panel, DNS or billing)
+
+Container apps:
   cdnctl container apps list --account <uuid>
   cdnctl container apps create --account <uuid> --name mobile-backend --image registry.example.com/acme/mobile-backend --tag 1.0.0 --port 8080 --healthcheck /health --healthcheck-type http|tcp|none --metrics-port 2112 --metrics-path /metrics --domain api.example.com --registry-credential <credential_uuid> --persistent-mount-path /app/data --persistent-storage-gb 5
-  cdnctl container apps update --account <uuid> --app <app_uuid> --domain api.example.com --healthcheck /health --healthcheck-type http --metrics-port 2112 --env-json '{"APP_URL":"https://api.example.com"}' [--env KEY=VALUE ...] [--unset-env KEY ...] [--replace-env] [--secret KEY=VALUE ...] [--unset-secret KEY ...] [--persistent-mount-path /app/data] [--persistent-storage-gb 10]
+  cdnctl container apps update --account <uuid> --app <app_uuid> --domain api.example.com --healthcheck /health --healthcheck-type http --metrics-port 2112 --env-json '{"APP_URL":"https://api.example.com"}' [--env KEY=VALUE ...] [--unset-env KEY ...] [--replace-env] [--secret KEY=VALUE ...] [--unset-secret KEY ...] [--persistent-mount-path /app/data]
       env semantics: --env-json and --env MERGE into the existing env map by default;
       pass --replace-env to REPLACE the whole map (keys not listed are removed)
       secrets vs env: use --secret for sensitive values (API keys, tokens). A key
@@ -236,7 +319,10 @@ Usage:
   cdnctl container apps expose --account <uuid> --app <app_uuid>
   cdnctl container apps restart --account <uuid> --app <app_uuid>
   cdnctl container apps scale --account <uuid> --app <app_uuid> --replicas 0
-  cdnctl container apps delete --account <uuid> --app <app_uuid> --yes
+  cdnctl container apps delete --account <uuid> --app <app_uuid> --yes [--release-hostnames a.example.com,b.example.com] [--confirm-shared-data-loss]
+                (an app that serves hostnames is deleted only when --release-hostnames names
+                 all of them, and an app whose database or storage another app uses only
+                 with --confirm-shared-data-loss; the refusal says which and lists the names)
   cdnctl container apps show --account <uuid> --app <app_uuid>
   cdnctl container apps rollback --account <uuid> --app <app_uuid> --revision <revision_uuid>
   cdnctl container apps create-preprod --account <uuid> --app <prod_app_uuid> --state shared|clone|isolated
@@ -250,8 +336,35 @@ Usage:
   cdnctl container apps wait --account <uuid> --app <app_uuid> --status running --timeout 300
   cdnctl container apps diagnose --account <uuid> --app <app_uuid>
   cdnctl container apps logs --account <uuid> --app <app_uuid> --tail 100 [--previous]
+  cdnctl container apps health --app <app_uuid> [--account <uuid>] [--json]
+                (the panel's Health tab: state, ready copies, CPU and memory against the
+                 limits, add-ons, what needs attention and the last error; exit 1 when
+                 something is an error, 0 for warnings and advice)
+  cdnctl container apps unexpose --app <app_uuid> --yes [--account <uuid>] [--json]
+                (removes the public address the platform gave the app; the app keeps
+                 running and its own domains keep working)
+  cdnctl container apps sync-from-prod --app <preprod_app_uuid> --yes [--account <uuid>] [--json]
+                (redeploys a test copy with the build production runs; data and settings
+                 are not touched)
+  cdnctl container apps resources options --app <app_uuid> [--account <uuid>] [--json]
+  cdnctl container apps resources upgrade --app <app_uuid> [--cpu-units N] [--memory-units N] [--storage-gb N] [--account <uuid>] [--json]
+                (options: the app's CPU, memory and disk limits, how far they can grow and
+                 what one more unit costs per month. upgrade: N is how many units to ADD;
+                 it prints the amount to pay now, the limits after payment and the checkout
+                 address. Payment is finished in the browser and nothing changes before it.
+                 The disk of an existing app grows only this way: apps update refuses
+                 --persistent-storage-gb)
   cdnctl container preflight --account <uuid>
-  cdnctl container usage --account <uuid>       (platform kullanım/metering özeti)
+  cdnctl container usage --account <uuid> [--refresh]
+                (what the account's apps and add-ons use against the package, with the
+                 last measurements; --refresh takes a new measurement first)
+  cdnctl container activity [--account <uuid>] [--limit 50] [--format table|json]
+                (what happened on the account's apps and buckets, newest first: when,
+                 what, how it ended, who asked for it)
+  cdnctl container image inspect --image <image> [--tag <tag>] [--registry-credential <credential_uuid>] [--no-scan] [--account <uuid>] [--json]
+                (what an image expects before an app is made from it: ports, volumes,
+                 the variables it reads and which of them are secrets; exit 1 when the
+                 registry does not let the image be read)
   cdnctl container registry-credentials list --account <uuid>
   cdnctl container registry-credentials create --account <uuid> --name docker --registry-url https://index.docker.io/v1/ --username <user> --password <token>
   cdnctl container registry-credentials delete --account <uuid> --credential <credential_uuid> --yes
@@ -277,39 +390,264 @@ Usage:
   cdnctl container jobs delete --account <uuid> --app <app_uuid> --job <job_uuid> --yes
   cdnctl container compose preview --account <uuid> --file docker-compose.yml
   cdnctl container compose apply --account <uuid> --file docker-compose.yml --yes
+  cdnctl container git analyze --repo <https_url> [--ref main] [--compose-path docker-compose.yml] [--env KEY=VALUE]... [--github-installation <id>] [--token-stdin] [--account <uuid>] [--json]
+  cdnctl container git deploy --repo <https_url> --yes [--ref main] [--compose-path docker-compose.yml] [--env KEY=VALUE]... [--keep-connected] [--github-installation <id>] [--token-stdin] [--no-wait] [--timeout 1800] [--account <uuid>] [--json]
+                (deploy from a git repository: analyze reads the repository's compose file and
+                 lists its services and the variables that have no value, and deploys nothing;
+                 deploy builds every service with a build on the platform and deploys the
+                 stack, then follows it to the end: exit 1 when it fails. --keep-connected:
+                 a push to the branch deploys again. A private repository's access token
+                 comes from CDNCTL_GIT_TOKEN or, with --token-stdin, from stdin; it is never
+                 a flag and never printed. --github-installation: use a GitHub connection)
+  cdnctl container git status [--wait] [--timeout 1800] [--account <uuid>] [--json]
+                (the account's latest deploy from git: state, step, builds, addresses;
+                 --wait follows it to the end; exit 1 when it failed)
+  cdnctl container git connections [--account <uuid>] [--format table|json]
+  cdnctl container git repositories [--account <uuid>] [--format table|json]
+                (connections: the GitHub connections and the connected repositories with
+                 their deployment UUID; repositories: what the connections can reach)
+  cdnctl container git rebuild --deployment <deployment_uuid> [--no-wait] [--timeout 1800] [--account <uuid>] [--json]
+                (builds and deploys the branch's current commit again, as a push would)
+  cdnctl container git staging (on|off) --deployment <deployment_uuid> [--state shared|isolated|clone] [--yes] [--account <uuid>] [--json]
+                (on: every app of the repository gets a test copy and a push deploys there,
+                 not to production; off removes the test copies and needs --yes)
+  cdnctl container git checks (on|off) --deployment <deployment_uuid> [--timeout-minutes 30] [--account <uuid>] [--json]
+                (on: a push is deployed only after its GitHub checks pass; GitHub
+                 connections only)
+  cdnctl container backups list [--account <uuid>] [--addon <name>] [--format table|json]
+  cdnctl container backups restore --addon <name> --file <backup> --confirmation <app_name> [--kind postgres|mysql|mariadb] [--legacy] [--account <uuid>] [--json]
+                (the daily backups of the account's managed databases, newest first: when,
+                 add-on, the app it belongs to, kind, size and file name. restore loads one
+                 back into the add-on and REPLACES its current data: --confirmation must be
+                 the app's name as the APP column shows it, otherwise exit 2 and nothing
+                 is sent; exit 1 when the restore fails)
+
+Object storage:
   cdnctl object-storage buckets list --account <uuid>
-  cdnctl object-storage buckets create --account <uuid> --name <bucket>
+  cdnctl object-storage buckets create --account <uuid> --name <bucket> [--visibility private|public] [--region <region>] [--quota-mb N] [--cors-file cors.json]
+  cdnctl object-storage buckets update --account <uuid> --bucket <bucket_uuid> [--visibility private|public] [--quota-mb N | --no-quota] [--cors-file cors.json | --no-cors] [--yes] [--json]
+                (changes only what is named and applies at once. --visibility public lets
+                 anyone on the internet read every object: it needs --yes. --quota-mb is the
+                 size limit of the bucket, --no-quota removes it; --cors-file is a JSON file
+                 with the CORS rules, --no-cors removes them)
+  cdnctl object-storage buckets retry --account <uuid> --bucket <bucket_uuid> [--json]
+                (tries the creation again for a bucket whose status is failed; exit 1 when
+                 it fails again, with the reason)
   cdnctl object-storage buckets usage --account <uuid> --bucket <bucket_uuid>
   cdnctl object-storage buckets delete --account <uuid> --bucket <bucket_uuid> --yes
+  cdnctl object-storage access-keys list [--account <uuid>] [--bucket <bucket_uuid>] [--format table|json]
+                (the active keys of the account's buckets: key UUID, name, access key ID,
+                 bucket, last use. The secret is shown only by create and rotate)
   cdnctl object-storage access-keys create --account <uuid> --bucket <bucket_uuid>
   cdnctl object-storage access-keys rotate --account <uuid> --key <key_uuid>
   cdnctl object-storage access-keys revoke --account <uuid> --key <key_uuid> --yes
   cdnctl object-storage bindings create --account <uuid> --app <app_uuid> --bucket <bucket_uuid> --access-key <key_uuid> --env-prefix S3
   cdnctl object-storage bindings delete --account <uuid> --app <app_uuid> --binding <binding_uuid> --yes
-  cdnctl init [--dir .] [--json] [--dry-run] [--method auto|git|compose|source] [--no-agent-bridge] [--wait]
-                (detects the stack and local AI agents, writes deploy notes to
-                 AGENTS.md/CLAUDE.md, writes cdnctl.yaml and, for a stack it knows
-                 (node, python, go, php, static site in . or public/ dist/ site/ www/),
-                 a Dockerfile when there is none; with no package it prints the purchase
-                 URL — payment finishes in the browser and a rerun resumes)
-                (--wait: when the package is missing, prints the purchase URL and resumes
-                 by itself once payment completes — polls every 15 s for 30 min)
-  cdnctl deploy [--dir .] [--account <uuid>] [--name <app>] [--dockerfile Dockerfile] [--app <app_uuid>] [--skip-checks] [--healthcheck /health | --no-healthcheck | --healthcheck-type http|tcp|none]
-                (new app with no /health route: asks; without a terminal, one of the health flags is required)
-                (add-ons declared under "addons:" in cdnctl.yaml — postgres, redis, mysql,
-                 nats, each with optional env_prefix, plan, storage_mb (mysql: url_scheme) —
-                 are enabled and ready BEFORE a new app's first deploy; on an existing app
-                 a declared add-on that is missing is enabled, one that exists is left as
-                 it is, and nothing is ever disabled or deleted for being absent from the file)
-                (archives the folder, uploads it, builds it on the platform with Kaniko
-                 and moves the app to the new image — creating and exposing it first if
-                 there is none; no git and no registry needed)
-  cdnctl deploy-token create [--account <uuid>] [--name "agent"]   (plain text shown ONCE)
-  cdnctl deploy-token list [--account <uuid>]
-  cdnctl deploy-token revoke --id <token_id> [--account <uuid>]
-                (deploy-only scope: source upload/build + app lifecycle; created from a
-                 cdnctl login session. Hand it to an agent: cdnctl configure --token cdnctl_...
-                 — it can never reach the panel, DNS or billing)
+
+Files (Push CDN):
+  cdnctl cp [-r] <localpath> [<account_uuid>:]<remotepath> [--force]
+  cdnctl cp [-r] [<account_uuid>]:<remotepath> <localpath> [--force]
+                (download; ":path" uses the default account; a single file up to 10 MB;
+                 with -r a remote folder's contents land in <localpath>)
+                (-r moves a folder as one archive in either direction, checked end
+                 to end, no 10 MB limit; --force replaces files that exist and differ)
+  cdnctl sync <src> <dst> [--account <uuid>] [--delete] [--max-delete N] [--dry-run] [-c|--checksum]
+  cdnctl sync ... [--exclude PATTERN ...] [--modify-window N]
+                (like rsync, one direction per run: exactly one side is remote
+                 (<account_uuid>:path or :path); the CONTENTS of <src> go into <dst>;
+                 only new and changed files move (size + mtime, or SHA-256 with -c);
+                 --delete removes what <src> lacks — refused for an empty <src> or
+                 above --max-delete, skipped when anything failed; symlinks are
+                 never copied or deleted; --dry-run prints the plan and changes nothing)
+  cdnctl files put [--account <uuid>] --file <local> --target-path <path> [--force]
+  cdnctl files ls [--account <uuid>] [--path <path>]
+  cdnctl files rm [--account <uuid>] --path <path> --yes
+  cdnctl files mkdir [--account <uuid>] --path <path>
+  cdnctl files get [--account <uuid>] --path <path> [--out <local>] [--force]
+  cdnctl push files upload|list|remove …   (the same file commands under the name the
+                 panel and the guides use for this flow: Push CDN)
+
+CDN: domains, certificates, origin and delivery rules:
+  cdnctl cdn status [--account <uuid>] [--since <saved_at>] [--format table|json]
+                (is the saved configuration at the edge: live, being published, failed,
+                 paused or never published. A command that saves prints a saved_at; with
+                 --since <saved_at> the answer says whether that save is at the edge.
+                 Exit 1 when the last publish failed)
+  cdnctl cdn publish [--account <uuid>] [--wait] [--timeout 300] [--format table|json]
+                (publishes the configuration as it is saved, for a publish that failed or
+                 never started. --wait, here and on every cdn command that saves, follows
+                 the publish until it is live at the edge: exit 1 when it fails or does not
+                 arrive within --timeout seconds)
+  cdnctl cdn domains list [--account <uuid>] [--format table|json]
+                (the account's domains and subdomains: ID, whether DNS points to the CDN,
+                 the certificate, HTTP/3, and the name a CNAME record must point to.
+                 Every domains command takes the domain by name; the ID works too)
+  cdnctl cdn domains add <domain> [--no-auto-cert] [--wait] [--account <uuid>]
+                (adds a domain; a name under a domain the account already has becomes its
+                 subdomain. A certificate is issued and renewed automatically unless
+                 --no-auto-cert. A new domain serves nothing until it is verified)
+  cdnctl cdn domains add-subdomain --parent <domain> --name <label> [--no-auto-cert] [--wait] [--account <uuid>]
+  cdnctl cdn domains verify <domain> [--wait] [--account <uuid>] [--format table|json]
+                (checks the proof that the domain is yours. While the proof is missing it
+                 prints the TXT record and the page tag, either of which proves it, and
+                 exits 1; run it again after adding one)
+  cdnctl cdn domains connect-dns <domain> [--wait] [--account <uuid>]
+                (for a domain whose DNS zone this account hosts: writes the record that
+                 points it to the CDN)
+  cdnctl cdn domains retry-cert <domain> [--after-dns-fix] [--account <uuid>] [--format table|json]
+                (asks for the domain's certificate now. --after-dns-fix restarts attempts
+                 that slowed down or stopped because DNS did not point to the CDN; it is
+                 refused while DNS still does not)
+  cdnctl cdn domains set-cert <domain> (--auto | --certificate <id>) [--wait] [--account <uuid>]
+                (--auto: certificates are issued and renewed for you. --certificate: use one
+                 you uploaded, by its ID)
+  cdnctl cdn domains http3 <domain> (on|off) [--wait] [--account <uuid>]
+  cdnctl cdn domains serve <domain> [--wait] [--account <uuid>]
+                (creates the default delivery rule for a domain that no rule serves)
+  cdnctl cdn domains rm <domain> --yes [--confirm-on-apps] [--wait] [--account <uuid>]
+                (deletes the domain and the subdomains under it. A domain that an app
+                 serves is refused with the list of apps until --confirm-on-apps is given)
+  cdnctl cdn domains target [--account <uuid>] [--format table|json]
+                (the name every domain's CNAME record points to)
+  cdnctl cdn domains destinations [--account <uuid>] [--format table|json]
+                (where each domain is served from: the account's content source or an app,
+                 and the apps a domain can be routed to)
+  cdnctl cdn domains route <domain> --to app:<uuid>|cdn [--rule <id>] [--dry-run] --yes [--wait] [--account <uuid>]
+                (routes a domain to an app of the account, or back to the content source
+                 with --to cdn. Always prints the change first; --dry-run stops there and
+                 needs no --yes. --rule names the delivery rule that takes a domain no rule
+                 serves yet)
+  cdnctl cdn domains verify-route <domain> [<domain> ...] [--account <uuid>] [--format table|json]
+                (asks the edge for each domain and compares the answer with its destination;
+                 exit 1 when one does not answer as expected; at most 10 domains)
+  cdnctl cdn redirects list [--account <uuid>] [--format table|json]
+                (redirects that send every request for a domain to another domain:
+                 ID, FROM, PROTOCOLS, TO)
+  cdnctl cdn redirects add --host <domain> [--host <domain> ...] --to <target> [--protocol http|https] [--wait] [--account <uuid>]
+                (--to is a domain, not a page: the visitor's path and query are kept.
+                 --to https://www.example.com names the protocol; --to www.example.com keeps
+                 the one the visitor used. Both protocols are redirected unless --protocol is given)
+  cdnctl cdn redirects update --id <id> [--host <domain> ...] [--to <target>] [--protocol http|https] [--keep-protocol|--no-keep-protocol] [--wait] [--account <uuid>]
+                (changes what the flags name and keeps the rest of the stored redirect)
+  cdnctl cdn redirects rm --id <id> --yes [--wait] [--account <uuid>]
+  cdnctl cdn ssl list [--account <uuid>] [--format table|json]
+                (the certificates the edge serves for your domains: ID, NAME, HOST, TYPE,
+                 EXPIRES, USED BY. For a certificate on your own origin server see cdnctl cert)
+  cdnctl cdn ssl show --id <id> [--account <uuid>] [--format table|json]
+                (one certificate: the names it covers, when it ends, the domains that use it;
+                 the private key is never printed)
+  cdnctl cdn ssl upload --host <domain> --cert fullchain.pem --key privkey.pem [--name <text>] [--wait] [--account <uuid>]
+                (your own certificate for a domain: --cert is the certificate followed by
+                 its chain. Domains it covers that have no working certificate start using it)
+  cdnctl cdn ssl replace --id <id> --cert fullchain.pem --key privkey.pem [--wait] [--account <uuid>]
+                (a renewed certificate in place of an uploaded one; the domains keep using it)
+  cdnctl cdn ssl recreate --id <id> [--account <uuid>]
+                (asks for a new automatic certificate in place of this one; refused
+                 while the domain does not point to the CDN)
+  cdnctl cdn ssl rm --id <id> --yes [--in-use] [--account <uuid>]
+                (a certificate that domains still use is not deleted: the refusal names
+                 them, and --in-use deletes it anyway; HTTPS then stops on those domains
+                 until they have another certificate)
+  cdnctl cdn ssl dns01 start --domain <domain> [--san <domain> ...] [--force] [--account <uuid>] [--format table|json]
+                (a certificate for a domain that does not point to the CDN yet: prints the
+                 TXT records to add at the domain's DNS provider. An open request is shown
+                 as it is; --force replaces it with a new one and new values)
+  cdnctl cdn ssl dns01 status --domain <domain> [--account <uuid>] [--format table|json]
+  cdnctl cdn ssl dns01 finish --domain <domain> [--timeout <seconds>] [--account <uuid>] [--format table|json]
+                (checks the records, has the certificate issued and installs it. Run it
+                 again after any stop: it goes on from where the request stands. Exit 1
+                 names the step that did not go through)
+  cdnctl cdn origin show [--account <uuid>] [--format table|json]
+                (the server the CDN fetches your content from: address, ports, Host
+                 header, path, protocol, timeout, and what DNS says about the address)
+  cdnctl cdn origin set [--address <host or IP>] [--http-port <n>] [--https-port <n>] [--host-header <name>|--keep-host-header] [--account <uuid>]
+  cdnctl cdn origin set ... [--https-only|--http-only|--both-protocols] [--path </dir/>] [--timeout <seconds>] [--force] [--wait]
+                (changes what the flags name and keeps the rest. A new address is checked
+                 first: one that does not resolve, or that points back to the CDN, is not
+                 saved unless --force. --keep-host-header sends the origin the domain the
+                 visitor asked for; --timeout is how long the CDN waits for the origin)
+  cdnctl cdn origin check --address <host or IP> [--format table|json]
+                (would this address work as an origin? exit 1 when it is not valid, does
+                 not resolve, or points back to the CDN)
+  cdnctl cdn origin tls show [--account <uuid>] [--format table|json]
+  cdnctl cdn origin tls set [--client-cert off|shared|account] [--verify on|off] [--verify-ca system|custom] [--verify-name <name>] [--ca-file ca.pem] [--wait] [--account <uuid>]
+                (how the edge and your origin prove themselves over HTTPS: --client-cert is
+                 the certificate the edge presents to the origin, --verify makes the edge check
+                 the origin's certificate, against the public CAs or your own with --ca-file.
+                 Changes what the flags name and keeps the rest. Where the installation
+                 does not offer this, both commands say so)
+  cdnctl cdn source show [--account <uuid>] [--format table|json]
+  cdnctl cdn source set <pull|push|hosting> [--app <uuid>] [--dry-run] --yes [--wait] [--account <uuid>]
+                (where the account's content comes from: your origin server, files you
+                 upload, or an app on the platform. set always prints first which domains
+                 change where they are served from; --dry-run stops there and needs no --yes.
+                 --app names the app that takes the domains when there are several)
+  cdnctl cdn transfer set <basic|cname> --yes [--wait] [--account <uuid>]
+                (the transfer type of the panel's Distribution settings)
+  cdnctl cdn images status [--account <uuid>] [--format table|json]
+  cdnctl cdn images (on|off) [--wait] [--account <uuid>]
+  cdnctl cdn images format <webp|webp-avif> [--wait] [--account <uuid>]
+  cdnctl cdn images check --host <domain> [--account <uuid>] [--format table|json]
+                (image optimization: on or off, WebP alone or AVIF first; check fetches the
+                 home page of a domain of the account and counts the formats its images
+                 arrive in)
+  cdnctl cdn mobile-redirect show [--account <uuid>] [--format table|json]
+  cdnctl cdn mobile-redirect set <domain> [--wait] [--account <uuid>]
+  cdnctl cdn mobile-redirect off [--wait] [--account <uuid>]
+                (sends visitors on mobile browsers to another domain with a temporary
+                 redirect, on every domain of the account; path and query are kept)
+  cdnctl cdn advanced-rules list [--account <uuid>] [--format table|json]
+                (the delivery rules: ID, DOMAINS, PATH, TYPE. A terminal gets the table; a
+                 pipe gets the API's JSON as before, unless --format says otherwise)
+  cdnctl cdn advanced-rules show --id <id> [--out rule.json] [--account <uuid>]
+                (one rule as JSON, printed or written to --out)
+  cdnctl cdn advanced-rules create --account <uuid> --file rule.json [--wait]
+  cdnctl cdn advanced-rules update --id <id> --file rule.json [--confirm-uncovered] [--wait] [--account <uuid>]
+  cdnctl cdn advanced-rules delete --id <id> --yes [--confirm-uncovered] [--wait] [--account <uuid>]
+                (create and update validate first and save only a rule that passes. A change
+                 that would leave a domain with no rule is refused with the list of those
+                 domains until --confirm-uncovered is given)
+  cdnctl cdn advanced-rules validate --account <uuid> --file rule.json [--id <id>]
+                (dry run: the same validation the save runs, writes nothing;
+                 exits non-zero when the rule would be rejected; with --id it is
+                 the dry run of an update of that rule)
+  cdnctl cdn advanced-rules options [--account <uuid>] [--format table|json]
+                (what a rule file can name on this account: its domains, the apps usable as
+                 an origin, the cache and security presets)
+  cdnctl purge --account <uuid> --path /sitemap.xml [--path /other] [--type exact|prefix|variants] [--save]
+  cdnctl purge --account <uuid> --paths "/a,/b,/c" [--type prefix]
+      --type exact     (default) just that URL
+      --type prefix    that path and everything under it
+      --type variants  every stored variant of the cache key
+  cdnctl purge all --account <uuid> --yes
+  cdnctl purge all status --account <uuid>
+  cdnctl purge saved list [--account <uuid>] [--format table|json]
+  cdnctl purge saved run --id <id> [--account <uuid>]
+  cdnctl purge saved rm --id <id> --yes [--account <uuid>]
+                (the paths a purge kept with --save: purge one entry again, or
+                 delete the entry; deleting it purges nothing)
+
+Certificates for your own server:
+  cdnctl cert list [--account <uuid>] [--json]
+  cdnctl cert create --domain example.com [--wildcard] [--account <uuid>]
+                (origin server certificates the panel issues and renews by itself, about 30 days
+                 before they expire: for example.com, and with --wildcard for *.example.com too.
+                 The domain's DNS zone must be hosted in this account and its nameservers must
+                 point to CDN.com.tr. list shows ID, names, status, expiry and last download)
+  cdnctl cert show (--domain example.com | --id <id>) [--account <uuid>] [--json]
+  cdnctl cert renew (--domain example.com | --id <id>) [--account <uuid>] [--json]
+  cdnctl cert delete (--domain example.com | --id <id>) --yes [--account <uuid>] [--json]
+                (show: one certificate in full, with its next renewal and its last error.
+                 renew: issue it again now; the API accepts a certificate that failed or is
+                 inside its renewal window and refuses one that is not due. delete needs a
+                 login session, not a certificate token)
+  cdnctl cert pull (--domain example.com | --id <id>) --out-dir /etc/ssl/example.com [--reload "systemctl reload nginx"] [--account <uuid>]
+                (writes fullchain.pem, cert.pem, chain.pem (0644) and privkey.pem (0600) into
+                 --out-dir and then runs --reload; when the files already hold that certificate
+                 it writes nothing and reloads nothing — safe to run every day. Exit 1 when the
+                 certificate is not issued yet or the reload command fails)
+  cdnctl cert pull --print-cron (--domain example.com | --id <id>) --out-dir /etc/ssl/example.com [--reload "systemctl reload nginx"] [--account <uuid>]
+                (prints a daily crontab line for that pull, with this binary's full path)
   cdnctl acme certbot-command --domain example.com [--wildcard] --email you@example.com [--account <uuid>]
                 (prints the certbot command that gets a Let's Encrypt certificate for the
                  domain — and with --wildcard for *.domain too — through DNS validation, plus
@@ -330,46 +668,58 @@ Usage:
                  account's DNS zones, and list, create and download the account's origin server
                  certificates (cdnctl cert). Save it on the server with
                  cdnctl configure --token cdnctl_acme_... or pass it as CDNCTL_TOKEN)
-  cdnctl cert list [--account <uuid>] [--json]
-  cdnctl cert create --domain example.com [--wildcard] [--account <uuid>]
-                (origin server certificates the panel issues and renews by itself, about 30 days
-                 before they expire: for example.com, and with --wildcard for *.example.com too.
-                 The domain's DNS zone must be hosted in this account and its nameservers must
-                 point to CDN.com.tr. list shows ID, names, status, expiry and last download)
-  cdnctl cert pull (--domain example.com | --id <id>) --out-dir /etc/ssl/example.com [--reload "systemctl reload nginx"] [--account <uuid>]
-                (writes fullchain.pem, cert.pem, chain.pem (0644) and privkey.pem (0600) into
-                 --out-dir and then runs --reload; when the files already hold that certificate
-                 it writes nothing and reloads nothing — safe to run every day. Exit 1 when the
-                 certificate is not issued yet or the reload command fails)
-  cdnctl cert pull --print-cron (--domain example.com | --id <id>) --out-dir /etc/ssl/example.com [--reload "systemctl reload nginx"] [--account <uuid>]
-                (prints a daily crontab line for that pull, with this binary's full path)
-  cdnctl mcp    (runs cdnctl as an MCP server: local AI agents call its deploy/check/status
-                 tools directly — stdio, works with Claude Code and Cursor)
-  cdnctl check [--dir .] [--json]
-                (local report card BEFORE deploy: localhost bind, secrets in code, SQLite,
-                 missing healthcheck (code and nginx/Apache/Caddy configs)... exit 1 on
-                 errors — nothing leaves your machine)
-  cdnctl purge --account <uuid> --path /sitemap.xml [--path /other] [--type exact|prefix|variants] [--save]
-  cdnctl purge --account <uuid> --paths "/a,/b,/c" [--type prefix]
-      --type exact     (default) just that URL
-      --type prefix    that path and everything under it
-      --type variants  every stored variant of the cache key
-  cdnctl purge all --account <uuid> --yes
-  cdnctl purge all status --account <uuid>
-  cdnctl packages list [--owned] [--format table|json]
-                (paid packages not yet attached to an account; the ID column is
-                 what the guides call PAID_PACKAGE_ID)
-  cdnctl cdn advanced-rules list [--account <uuid>]
-  cdnctl cdn advanced-rules create --account <uuid> --file rule.json
-  cdnctl cdn advanced-rules validate --account <uuid> --file rule.json
-                (dry run: the same validation the save runs, writes nothing;
-                 exits non-zero when the rule would be rejected)
-  cdnctl waf logs [--account <uuid>] [--range 1h|1d|7d|30d] [--format table|json]
+
+DNS:
+  cdnctl dns zones list [--account <uuid>] [--format table|json]
+  cdnctl dns records list --zone <zone> [--type <type>] [--search <text>] [--account <uuid>] [--format table|json]
+  cdnctl dns records add --zone <zone> --name <name> --type <type> --content <value> [--ttl 300] [--prio <n>] [--dry-run]
+  cdnctl dns records add --zone <zone> --name <name> --cdn [--app <uuid>] [--dry-run]
+  cdnctl dns records update --zone <zone> (--id <id> | --name <name> --type <type>) [--content <value>] [--ttl <seconds>] [--prio <n>] [--cdn | --no-cdn] [--dry-run]
+  cdnctl dns records rm --zone <zone> (--id <id> | --name <name> --type <type>) --yes [--dry-run]
+  cdnctl dns records apply --zone <zone> --file <ops.json> [--comment <text>] [--dry-run]
+                (the account's DNS zones and their records, classic and Geo DNS
+                 alike. --name is the name inside the zone: www, or @ for the zone
+                 itself. --cdn serves the name through the CDN, --no-cdn takes it
+                 off. update and rm name the record by --id (from records list) or
+                 by --name with --type. On a Geo DNS zone the API checks a change
+                 before it is applied and --dry-run shows what it would do; apply
+                 sends a JSON list of changes there. rm needs --yes)
+
+Protection:
+  cdnctl security show [--account <uuid>] [--format table|json]
+                (what protects the account now: WAF, bot check, HSTS, rate limit and
+                 how many IP addresses, countries and networks are blocked)
+  cdnctl security rate-limit set --requests <per-second> [--account <uuid>] [--wait]
+  cdnctl security rate-limit off [--account <uuid>] [--wait]
+                (requests per second each visitor IP may make on each domain)
+  cdnctl security ip list [--account <uuid>] [--format table|json]
+  cdnctl security ip block <ip|cidr> ... [--account <uuid>] [--wait]
+  cdnctl security ip unblock <ip|cidr> ... [--account <uuid>] [--wait]
+  cdnctl security ip clear --yes [--account <uuid>]
+  cdnctl security country list [--account <uuid>] [--format table|json]
+  cdnctl security country block <code> ... [--account <uuid>] [--wait]
+  cdnctl security country unblock <code> ... [--account <uuid>] [--wait]
+  cdnctl security country clear --yes [--account <uuid>]
+  cdnctl security asn list [--account <uuid>] [--format table|json]
+  cdnctl security asn block <number> ... [--account <uuid>] [--wait]
+  cdnctl security asn unblock <number> ... [--account <uuid>] [--wait]
+  cdnctl security asn clear --yes [--account <uuid>]
+                (the account's block lists: a request from a listed IP address or
+                 range, country (two-letter code) or network (ASN) gets 403. block
+                 and unblock keep the rest of the list; removing the last entries
+                 needs --yes, as clear does)
+  cdnctl security hsts (on|off) [--account <uuid>] [--wait]
+                (tells browsers to use HTTPS only for the account's domains)
+  cdnctl waf logs [--account <uuid>] [--range 1h|1d|7d|30d (default 1h)] [--format table|json]
   cdnctl waf show <ref> [--account <uuid>] [--format table|json]
                 (one blocked request in detail: <ref> is the Reference ID on the
                  block page — all 32 characters, or the first 12+ the panel shows;
                  last 30 days; prints every matched rule and a verdict; exit 1
                  when nothing matches)
+  cdnctl waf logs export [--range 1h|1d|7d|30d] [--show blocked|log-only|all] [--limit <n>] [--format csv|json] [--out <file>] [--account <uuid>]
+                (the matched requests one per row, newest first, up to 10,000:
+                 reference id, time, client IP, country, method, URL, rule and
+                 response code. Without --out the rows go to the standard output)
   cdnctl waf insights [--account <uuid>] [--format table|json]
                 (the panel's Repeated blocks card: the last 7 days' blocks grouped by
                  rule, path and the field the rule matched, most first, with how many
@@ -389,28 +739,108 @@ Usage:
   cdnctl waf exclusions rm <id> [--account <uuid>] [--format table|json] --yes
                 (the account's WAF exceptions, at most 50; removing one makes its
                  rule apply on that path again within 1-2 minutes)
+  cdnctl waf exclusions add --rule <id> --path <path> [--prefix] [--field <field>] [--note <text>] [--dry-run] [--account <uuid>]
+                (an exception written by hand: the rule stops applying on that exact
+                 path, with --prefix on everything under it too; --field narrows it
+                 to one request field such as ARGS:content. --dry-run adds nothing
+                 and prints what it would cover. An exception that would switch the
+                 rule off for the whole site needs --yes)
+  cdnctl waf status [--account <uuid>] [--format table|json]
+  cdnctl waf on [--account <uuid>] [--wait]
+  cdnctl waf off --yes [--account <uuid>] [--wait]
+                (the site-wide WAF. status: on or off, whether it blocks or only
+                 logs, the allowed methods and the bot check. off needs --yes.
+                 --wait stays until the change is live at the edge, at most
+                 --timeout seconds, default 300)
+  cdnctl waf mode block [--account <uuid>]
+  cdnctl waf mode detect [--path <path>] [--prefix] [--days 7|14|30] [--account <uuid>]
+                (detect: the WAF only logs and stops nothing, on the whole site or,
+                 with --path (repeatable, up to 20), on those exact paths only;
+                 --prefix: and everything under them. For 7, 14 or 30 days (default
+                 30), then it blocks again by itself; block ends it now)
+  cdnctl waf methods list [--account <uuid>] [--format table|json]
+  cdnctl waf methods set <METHOD> ... [--account <uuid>] [--wait]
+                (the HTTP methods the WAF lets through, from GET HEAD POST OPTIONS
+                 PUT PATCH DELETE; GET must stay on the list and the WAF must be on)
+  cdnctl waf bot-check status [--range 1h|1d|7d|30d] [--account <uuid>] [--format table|json]
+  cdnctl waf bot-check off|risk [--account <uuid>]
+  cdnctl waf bot-check all --yes [--account <uuid>]
+                (the bot check: a short verification a browser passes by itself.
+                 risk checks only visitors that look risky; all checks every
+                 visitor and stops tools that load pages without JavaScript, so
+                 it is for the time of an attack. status shows what it did)
+
+Logs, usage and history:
   cdnctl logs status [--account <uuid>] [--format table|json]
   cdnctl logs list [--account <uuid>] [--day YYYY-MM-DD] [--format table|json]
   cdnctl logs pull [--account <uuid>] [--day YYYY-MM-DD] [--out <dir>]
                 (delivered edge access logs, gzipped JSON lines, one file per
                  edge per 5 minutes; --day is UTC, default today; pull skips
-                 files already downloaded. Turn delivery on in the panel.)
+                 files already downloaded. Turn delivery on with logs enable.)
   cdnctl logs grep --from <time> [--to <time>] [--account <uuid>] [--format json|table] [--count] [--cache-dir <dir>]
   cdnctl logs grep ... [--ip <addr|cidr>] [--status 404|5xx,...] [--host <name>] [--path <text>]
   cdnctl logs grep ... [--method GET] [--cache HIT|MISS|...] [--country TR] [--text <text>]
                 (searches on this computer: downloads only the 5-minute files that
                  overlap the window — into the same cache as pull — and filters each
                  line; time without a zone is this computer's local time)
+  cdnctl logs enable [--mask-ip|--no-mask-ip] [--account <uuid>]
+  cdnctl logs disable --yes [--account <uuid>]
+                (turn the delivery of the access logs on or off. --mask-ip keeps
+                 the network of a visitor's address and drops the host part;
+                 without either flag the stored choice stays)
+  cdnctl usage quota [--account <uuid>] [--format table|json]
+  cdnctl usage platform [--limit 30] [--refresh] [--account <uuid>] [--format table|json]
+                (quota: the month's pool against the package: used, remaining and
+                 what used it. platform: hourly storage, disk, database and traffic
+                 figures; --refresh takes a new snapshot first)
+  cdnctl usage traffic [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--account <uuid>] [--format table|json|csv] [--out <file>]
+  cdnctl usage cache [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--account <uuid>] [--format table|json|csv] [--out <file>]
+                (the data delivered, and the cache's hits and misses: by the hour for
+                 one day, by the day for a range of at most 366 days. Without dates:
+                 today; with only one of them: that day)
+  cdnctl usage edge [--period 24h|7d|30d] [--account <uuid>] [--format table|json]
+                (traffic quality: requests, protocols, 4xx and 5xx answers, cache and
+                 origin health over the last 24 hours, 7 or 30 days)
+  cdnctl operations list [--account <uuid>] [--status running|failed|done] [--limit 25] [--format table|json]
+  cdnctl operations show <id> [--format table|json]
+  cdnctl operations wait <id> [--timeout 300]
+                (the long-running jobs of your accounts, such as an account being set
+                 up or an app deploy. wait stays until the operation ends: exit 0
+                 when it succeeded, 1 when it failed, was cancelled or the time ran out)
+  cdnctl notifications list [--unread] [--limit 20] [--format table|json]
+  cdnctl notifications count
+  cdnctl notifications read <id> ...
+  cdnctl notifications read --all
+  cdnctl notifications rm <id> ... --yes
+                (the notices the panel's bell shows, for all your accounts)
+  cdnctl activity list [--account <uuid>] [--action <type>] [--limit 25] [--page <n>] [--format table|json]
+                (who changed what on the account, newest first)
+
+AI assistants and integrations:
+  cdnctl mcp    (runs cdnctl as an MCP server over stdio, for Claude Code, Cursor and other
+                 local AI agents. Every command that only reads is a tool: apps, logs, WAF,
+                 cache, buckets, files and more. A tool that changes something sends
+                 nothing without "confirm": true, or previews first. Never tools: deleting
+                 or pausing an account, restoring a database, turning the WAF off, team
+                 changes, paying, and anything that answers with a secret)
+  cdnctl site-token list [--account <uuid>] [--format table|json]
+  cdnctl site-token create [--account <uuid>] [--name "Blog"] [--domain blog.example.com]   (plain text shown ONCE)
+  cdnctl site-token revoke --id <token_id> --yes [--account <uuid>] [--format table|json]
+                (connection keys for an integration outside the panel, such as the
+                 WordPress plugin: it connects with the key, not with a password. list
+                 never shows a key, only what it starts with)
 
 Destructive commands (delete/revoke/purge all) require an explicit --yes flag.
 
 Environment:
-  CDN_ENDPOINT, CDN_ACCESS_TOKEN (or CDNCTL_TOKEN), CDN_ACCOUNT, CDNCTL_BASE_URL, CDNCTL_BIN_DIR
+  CDN_ENDPOINT, CDN_ACCESS_TOKEN (or CDNCTL_TOKEN), CDN_ACCOUNT, CDNCTL_LANG, CDNCTL_BASE_URL, CDNCTL_BIN_DIR
+  CDNCTL_GIT_TOKEN (the access token of a private repository, for container git)
 
 Config:
   ~/.cdn/config.json
 
-All commands print JSON.
+Commands print JSON; a line with --format or --json prints a table or text for a person and JSON on request.
+Exit code: 0 done, 1 the API refused or the work failed, 2 wrong usage, a missing --yes or no usable token.
 
 `, version)
 }
@@ -437,7 +867,7 @@ func parseArgsWithSwitches(args []string, switches map[string]bool) parsedArgs {
 			parts := strings.SplitN(key, "=", 2)
 			key = parts[0]
 			value = parts[1]
-		} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "--") && !switches[strings.ReplaceAll(key, "-", "_")] {
+		} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "--") && key != "json" && !switches[strings.ReplaceAll(key, "-", "_")] {
 			i++
 			value = args[i]
 		}
@@ -494,17 +924,31 @@ func cmdLogin(args parsedArgs) error {
 		"email":    email,
 		"password": requiredOrPrompt(args, "password", "Password", true),
 	}
+	// An account with two-factor sign-in needs its code too (login_2fa.go).
+	if code := loginCode(args); code != "" {
+		payload["code"] = code
+	}
 	response, err := requestJSONPublic(cfg, http.MethodPost, "login", payload)
 	if err != nil {
 		return err
 	}
+	if response, err = loginSecondFactor(cfg, payload, response); err != nil {
+		return err
+	}
 	token, _ := response["token"].(string)
 	if token == "" || response["status"] != "success" {
-		_ = printJSON(map[string]any{
+		failure := map[string]any{
 			"status":      false,
 			"message":     firstString(response, "message", "error", "Login failed"),
 			"http_status": response["_http_status"],
-		})
+		}
+		if code := strval(response["code"]); code != "" {
+			failure["code"] = code
+		}
+		_ = printJSON(failure)
+		if text := loginRefusal(payload, response); text != "" {
+			return errExitMessage(1, text)
+		}
 		return errExit(1)
 	}
 	cfg.Token = token
@@ -523,96 +967,61 @@ func cmdLogin(args parsedArgs) error {
 	})
 }
 
-// cmdLogout forgets the saved session (token, default account, stored email)
-// while keeping the endpoint, so the next command must re-authenticate. It
-// edits the config file directly rather than via readConfig so a token coming
-// from CDN_ACCESS_TOKEN/CDNCTL_TOKEN in the environment is never written into
-// the file; that env token is out of our reach, so we point it out instead.
-func cmdLogout(_ parsedArgs) error {
-	// Clear every file readConfig() reads, not just the one writeConfig() writes.
-	// Credentials left in the legacy ~/.cdnctl/config.json survived logout, so the
-	// CLI printed "Logged out" and the very next command was still authenticated —
-	// the worst possible failure for a command whose entire job is to end a session.
-	hadToken := false
-	for _, path := range []string{configPath(), legacyConfigPath()} {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		var stored config
-		if json.Unmarshal(data, &stored) != nil {
-			continue
-		}
-		if stored.Token != "" {
-			hadToken = true
-		}
-		stored.Token = ""
-		stored.Account = ""
-		stored.Email = ""
-		cleaned, err := marshalIndentNoHTMLEscape(stored)
-		if err != nil {
-			return err
-		}
-		if err := os.WriteFile(path, append(cleaned, '\n'), 0o600); err != nil {
-			return err
-		}
-	}
-	// The config file may not exist at all; make sure the primary one does, so a
-	// later login has somewhere to write.
-	cfg := readConfig()
-	cfg.Token = ""
-	cfg.Account = ""
-	cfg.Email = ""
-	if err := writeConfig(cfg); err != nil {
-		return err
-	}
-	// Say it only if it is true: read the state back the way every other command
-	// will read it.
-	if remaining := readConfig(); remaining.Token != "" {
-		fmt.Fprintln(os.Stderr, "Warning: a token is still active after logout — check CDN_ACCESS_TOKEN/CDNCTL_TOKEN and "+configPath())
-	}
-	if os.Getenv("CDN_ACCESS_TOKEN") != "" || os.Getenv("CDNCTL_TOKEN") != "" {
-		fmt.Fprintln(os.Stderr, "Note: a token is still set via CDN_ACCESS_TOKEN/CDNCTL_TOKEN; unset it to fully log out.")
-	}
-	if hadToken {
-		fmt.Println("Logged out. Cleared token, default account, and stored email.")
-	} else {
-		fmt.Println("No stored login; nothing to clear.")
-	}
-	return nil
-}
-
 // cmdWhoami reports the active session: the endpoint, the authenticated user
 // (fetched live from /profile so it reflects the token actually in use), and
 // the selected default account. It falls back to the locally stored email when
 // the live lookup can't run (no token, offline, or an expired/rejected token).
-func cmdWhoami(_ parsedArgs) error {
+func cmdWhoami(args parsedArgs) error {
 	cfg := readConfig()
-	fmt.Printf("Endpoint: %s\n", cfg.Endpoint)
+	answer := map[string]any{"endpoint": cfg.Endpoint, "logged_in": false, "account": nil}
+	lines := []string{fmt.Sprintf(T("Endpoint: %s"), cfg.Endpoint)}
+	failed := false
 
 	if cfg.Token == "" {
-		fmt.Println("User:     not logged in — run: cdnctl login")
-	} else if resp, err := requestJSON(http.MethodGet, "profile", nil); err != nil {
-		fmt.Printf("User:     %s (lookup error: %v)\n", storedWho(cfg), err)
-	} else if user, ok := resp["user"].(map[string]any); ok && httpStatusOf(resp) == 200 {
-		fmt.Printf("User:     %s\n", describeUser(user))
-	} else if netErr, ok := resp["error"].(string); ok && httpStatusOf(resp) == 0 {
-		fmt.Printf("User:     %s (stored; cannot reach %s: %s)\n", storedWho(cfg), cfg.Endpoint, netErr)
+		lines = append(lines, T("User:     not logged in. Run: cdnctl login"))
 	} else {
-		fmt.Printf("User:     %s (stored; token rejected [http %d] — re-run: cdnctl login)\n", storedWho(cfg), httpStatusOf(resp))
+		resp, err := requestJSON(http.MethodGet, "profile", nil)
+		user := childMap(resp, "user")
+		switch {
+		case err == nil && user != nil && httpStatusOf(resp) == 200:
+			answer["logged_in"], answer["user"] = true, terminalSafe(describeUser(user))
+			lines = append(lines, fmt.Sprintf(T("User:     %s"), answer["user"]))
+		case err == nil && httpStatusOf(resp) != 0:
+			failed = true
+			answer["message"] = fmt.Sprintf(T("User:     %s (saved; the token was refused, HTTP %d). Run: cdnctl login"), storedWho(cfg), httpStatusOf(resp))
+			lines = append(lines, strval(answer["message"]))
+		default:
+			failed = true
+			reason := strval(resp["error"])
+			if err != nil {
+				reason = err.Error()
+			}
+			answer["message"] = fmt.Sprintf(T("User:     %s (saved; %s cannot be reached: %s)"), storedWho(cfg), cfg.Endpoint, terminalSafe(reason))
+			lines = append(lines, strval(answer["message"]))
+		}
 	}
 
-	if cfg.Account != "" {
-		switch label, state := accountLabel(cfg.Account); {
-		case label != "":
-			fmt.Printf("Account:  %s (%s)\n", cfg.Account, label)
-		case state == "missing":
-			fmt.Printf("Account:  %s (not in your accounts)\n", cfg.Account)
-		default:
-			fmt.Printf("Account:  %s\n", cfg.Account)
+	switch label, state := "", ""; {
+	case cfg.Account == "":
+		lines = append(lines, T("Account:  none selected. Pick one with: cdnctl accounts use <uuid>"))
+	default:
+		answer["account"] = cfg.Account
+		if label, state = accountLabel(cfg.Account); label != "" {
+			answer["account_name"] = terminalSafe(label)
+			lines = append(lines, fmt.Sprintf(T("Account:  %s (%s)"), cfg.Account, terminalSafe(label)))
+		} else if state == "missing" {
+			lines = append(lines, fmt.Sprintf(T("Account:  %s (not in your accounts)"), cfg.Account))
+		} else {
+			lines = append(lines, fmt.Sprintf(T("Account:  %s"), cfg.Account))
 		}
+	}
+	if args.Bools["json"] {
+		_ = printJSON(answer)
 	} else {
-		fmt.Println("Account:  none selected — pick one with: cdnctl accounts use <uuid>")
+		fmt.Println(strings.Join(lines, "\n"))
+	}
+	if failed {
+		return errExit(1)
 	}
 	return nil
 }
@@ -668,7 +1077,7 @@ func describeUser(user map[string]any) string {
 	// firstString treats its last arg as a literal fallback, so pass "".
 	line := firstString(user, "email", "")
 	if line == "" {
-		line = "logged in"
+		line = T("logged in")
 	}
 	if name := strings.TrimSpace(firstString(user, "name", "") + " " + firstString(user, "surname", "")); name != "" {
 		line = fmt.Sprintf("%s (%s)", line, name)
@@ -1259,14 +1668,19 @@ func cmdAccounts(args parsedArgs) error {
 	if len(args.Positionals) >= 1 {
 		action = args.Positionals[0]
 	}
+	// show, create, rename, pause, resume, attach-package, delete and
+	// cancel-deletion live in accounts_more.go.
+	if handled, err := accountsExtra(action, args); handled {
+		return err
+	}
 	switch action {
 	case "list":
 		return printRequest(http.MethodGet, "accounts", nil)
 	case "ls":
-		return cmdAccountsLs()
+		return cmdAccountsLs(args)
 	case "use":
 		if len(args.Positionals) < 2 || args.Positionals[1] == "" {
-			return fmt.Errorf("usage: cdnctl accounts use <uuid>")
+			return platformUsage("cdnctl accounts use <uuid>")
 		}
 		if err := checkAccountID(args.Positionals[1]); err != nil {
 			return err
@@ -1276,8 +1690,8 @@ func cmdAccounts(args parsedArgs) error {
 		if err := writeConfig(cfg); err != nil {
 			return err
 		}
-		fmt.Printf("Saved default account: %s\n", cfg.Account)
-		fmt.Println("Account-scoped commands now use it automatically (override any time with --account).")
+		fmt.Printf(T("Saved default account: %s")+"\n", cfg.Account)
+		fmt.Println(T("Commands that need an account now use it (--account names another one)."))
 		// Switching accounts is almost always a step inside a larger task — most
 		// often "init told me this account cannot deploy, use another one". Saying
 		// only what was saved leaves the person exactly where they were stuck, so
@@ -1288,7 +1702,7 @@ func cmdAccounts(args parsedArgs) error {
 		if account := readConfig().Account; account != "" {
 			fmt.Println(account)
 		} else {
-			fmt.Println("No default account. Set one with: cdnctl accounts use <uuid>")
+			fmt.Println(T("No default account. Set one with: cdnctl accounts use <uuid>"))
 		}
 		return nil
 	case "clear":
@@ -1297,32 +1711,37 @@ func cmdAccounts(args parsedArgs) error {
 		if err := writeConfig(cfg); err != nil {
 			return err
 		}
-		fmt.Println("Cleared the default account.")
+		fmt.Println(T("Cleared the default account."))
 		return nil
 	default:
-		usage(os.Stderr)
-		return errExit(2)
+		return commandUsage("accounts", args)
 	}
 }
 
 // cmdAccountsLs prints a compact, human-friendly account list (uuid, domain,
 // type) instead of the full `accounts list` JSON, which is large. Handy for
 // finding the uuid to pass to `accounts use`.
-func cmdAccountsLs() error {
-	resp, err := requestJSON(http.MethodGet, "accounts", nil)
+func cmdAccountsLs(args parsedArgs) error {
+	resp, err := platformGet("accounts", T("The accounts could not be read: %s"))
 	if err != nil {
 		return err
 	}
 	list, ok := resp["accounts"].([]any)
 	if !ok {
-		// Unexpected shape — fall back to the raw response so nothing is hidden.
-		return printJSON(resp)
+		return errExitAnswer(1, fmt.Sprintf(T("The accounts could not be read: %s"), T("unexpected response from the API")), resp)
+	}
+	if args.Bools["json"] {
+		rows := make([]any, 0, len(list))
+		for _, account := range arrayMap(list) {
+			rows = append(rows, map[string]any{"uuid": account["uuid"], "domain": account["domain"], "type": account["cdn_method_type"]})
+		}
+		return printJSON(map[string]any{"accounts": rows})
 	}
 	if len(list) == 0 {
-		fmt.Fprintln(os.Stderr, "No accounts.")
+		fmt.Fprintln(os.Stderr, T("No accounts."))
 		return nil
 	}
-	fmt.Fprintf(os.Stderr, "%-36s  %-32s  %s\n", "UUID", "DOMAIN", "TYPE")
+	fmt.Fprintf(os.Stderr, "%-36s  %-32s  %s\n", "UUID", T("DOMAIN"), T("TYPE"))
 	for _, item := range list {
 		m, _ := item.(map[string]any)
 		fmt.Printf("%-36s  %-32s  %s\n", strval(m["uuid"]), strval(m["domain"]), strval(m["cdn_method_type"]))
@@ -1542,6 +1961,9 @@ func printFileResponse(response map[string]any) error {
 	if err := printJSON(response); err != nil {
 		return err
 	}
+	if sessionEnded(response) {
+		return answeredRefusal(response)
+	}
 	if !responseOK(response) {
 		return errExit(1)
 	}
@@ -1549,9 +1971,8 @@ func printFileResponse(response map[string]any) error {
 }
 
 func cmdFiles(args parsedArgs) error {
-	if len(args.Positionals) < 1 {
-		usage(os.Stderr)
-		return errExit(2)
+	if len(args.Positionals) < 1 || !containsString([]string{"put", "ls", "rm", "mkdir", "get"}, args.Positionals[0]) {
+		return commandUsage("files", args)
 	}
 	action := args.Positionals[0]
 	account := resolveAccount(args)
@@ -1575,7 +1996,7 @@ func cmdFiles(args parsedArgs) error {
 			"path": option(args, "path", ""),
 		})
 	case "rm":
-		if err := requireYes(args, "delete file"); err != nil {
+		if err := requireYes(args, T("delete file")); err != nil {
 			return err
 		}
 		return printRequest(http.MethodPost, fmt.Sprintf("accounts/%s/files/delete", account), map[string]any{
@@ -1588,12 +2009,14 @@ func cmdFiles(args parsedArgs) error {
 	case "get":
 		return cpDownload(account, required(args, "path"), option(args, "out", ""), false, args.Bools["force"])
 	default:
-		usage(os.Stderr)
-		return errExit(2)
+		return commandUsage("files", args)
 	}
 }
 
 func cmdPurge(args parsedArgs) error {
+	if len(args.Positionals) >= 1 && args.Positionals[0] == "saved" {
+		return cmdPurgeSaved(args)
+	}
 	account := resolveAccount(args)
 
 	if len(args.Positionals) >= 1 && args.Positionals[0] == "all" {
@@ -1601,7 +2024,7 @@ func cmdPurge(args parsedArgs) error {
 		if args.Positionals[len(args.Positionals)-1] == "status" {
 			return printRequest(http.MethodGet, base+"/purge_all_status", nil)
 		}
-		if err := requireYes(args, "purge the entire account cache"); err != nil {
+		if err := requireYes(args, T("purge the entire account cache")); err != nil {
 			return err
 		}
 		return printRequest(http.MethodPost, base+"/purge_all", map[string]any{})
@@ -1643,8 +2066,7 @@ func cmdPurge(args parsedArgs) error {
 
 func cmdContainer(args parsedArgs) error {
 	if len(args.Positionals) < 1 {
-		usage(os.Stderr)
-		return errExit(2)
+		return commandUsage("container", args)
 	}
 	resource := args.Positionals[0]
 
@@ -1652,6 +2074,11 @@ func cmdContainer(args parsedArgs) error {
 	if resource == "preflight" {
 		account := resolveAccount(args)
 		return printRequest(http.MethodGet, fmt.Sprintf("accounts/%s/platform/container/preflight", account), nil)
+	}
+	// Resources that live in their own files (container_extras.go,
+	// container_backups.go): backups, image, activity, usage --refresh.
+	if handled, err := containerExtra(resource, args); handled {
+		return err
 	}
 	// The help centre documented `container usage` in seven locales while the CLI
 	// had no such command — the endpoint existed, only the wiring was missing.
@@ -1661,8 +2088,7 @@ func cmdContainer(args parsedArgs) error {
 	}
 
 	if len(args.Positionals) < 2 {
-		usage(os.Stderr)
-		return errExit(2)
+		return commandUsage("container", args)
 	}
 	action := args.Positionals[1]
 	switch resource {
@@ -1679,12 +2105,15 @@ func cmdContainer(args parsedArgs) error {
 	case "compose":
 		return cmdCompose(action, args)
 	default:
-		usage(os.Stderr)
-		return errExit(2)
+		return commandUsage("container", args)
 	}
 }
 
 func cmdContainerApps(action string, args parsedArgs) error {
+	// Actions that live in their own files (container_extras.go).
+	if handled, err := containerAppsExtra(action, args); handled {
+		return err
+	}
 	account := resolveAccount(args)
 	if action == "list" {
 		response, err := requestJSON(http.MethodGet, fmt.Sprintf("accounts/%s/platform/container/apps", account), nil)
@@ -1692,7 +2121,13 @@ func cmdContainerApps(action string, args parsedArgs) error {
 			return err
 		}
 		if wantsJSON(args) {
-			return printJSON(response)
+			if err := printJSON(response); err != nil {
+				return err
+			}
+			return answeredRefusal(response)
+		}
+		if refused, reason := apiRefused(response); refused {
+			return errExitMessage(1, fmt.Sprintf(T("The apps could not be read: %s"), reason))
 		}
 		printAppListSummary(response)
 		return nil
@@ -1768,18 +2203,19 @@ func cmdContainerApps(action string, args parsedArgs) error {
 		return printRequest(http.MethodPost, base+"/scale", map[string]any{
 			"replicas": intOption(args, "replicas", 0),
 		})
-	case "delete":
-		if err := requireYes(args, "delete container app"); err != nil {
-			return err
-		}
-		return printRequest(http.MethodDelete, base, nil)
 	case "show":
 		response, err := requestJSON(http.MethodGet, base, nil)
 		if err != nil {
 			return err
 		}
 		if wantsJSON(args) {
-			return printJSON(response)
+			if err := printJSON(response); err != nil {
+				return err
+			}
+			return answeredRefusal(response)
+		}
+		if refused, reason := apiRefused(response); refused {
+			return errExitMessage(1, fmt.Sprintf(T("The app could not be read: %s"), reason))
 		}
 		printAppSummary(response)
 		return nil
@@ -1822,12 +2258,16 @@ func cmdContainerApps(action string, args parsedArgs) error {
 		}
 		return printRequest(http.MethodGet, path, nil)
 	default:
-		usage(os.Stderr)
-		return errExit(2)
+		return commandUsage("container", args)
 	}
 }
 
 func cmdContainerAppUpdate(base string, args parsedArgs) error {
+	// The API refuses a disk size on update (422 prohibited): growing the disk
+	// is a paid upgrade with its own command. Said here, before anything is sent.
+	if _, given := args.Options["persistent_storage_gb"]; given {
+		return errExitMessage(2, T("--persistent-storage-gb works only on apps create. A larger disk for an existing app is a paid upgrade: `cdnctl container apps resources upgrade --app <app_uuid> --storage-gb N` (N = GB to add). Nothing was sent."))
+	}
 	payload := map[string]any{}
 	for _, key := range []string{"image", "tag"} {
 		if value, ok := args.Options[key]; ok {
@@ -1937,13 +2377,6 @@ func cmdContainerAppUpdate(base string, args parsedArgs) error {
 		payload["persistent_storage_enabled"] = value != ""
 		payload["persistent_mount_path"] = value
 	}
-	if value, ok := args.Options["persistent_storage_gb"]; ok {
-		i, err := strconv.Atoi(value)
-		if err != nil {
-			return fmt.Errorf("--persistent-storage-gb must be an integer")
-		}
-		payload["persistent_storage_size_gb"] = i
-	}
 	return printRequest(http.MethodPatch, base, payload)
 }
 
@@ -1961,13 +2394,12 @@ func cmdRegistryCredentials(action string, args parsedArgs) error {
 		})
 	case "delete":
 		credential := required(args, "credential")
-		if err := requireYes(args, "delete registry credential"); err != nil {
+		if err := requireYes(args, T("delete registry credential")); err != nil {
 			return err
 		}
 		return printRequest(http.MethodDelete, fmt.Sprintf("accounts/%s/platform/container/registry-credentials/%s", account, credential), nil)
 	default:
-		usage(os.Stderr)
-		return errExit(2)
+		return commandUsage("container", args)
 	}
 }
 
@@ -2020,8 +2452,7 @@ func cmdAddons(action string, args parsedArgs) error {
 			"delete_data": args.Bools["delete_data"],
 		})
 	default:
-		usage(os.Stderr)
-		return errExit(2)
+		return commandUsage("container", args)
 	}
 }
 
@@ -2037,7 +2468,10 @@ func cmdImports(action string, args parsedArgs) error {
 		if err != nil {
 			return err
 		}
-		return printJSON(response)
+		if err := printJSON(response); err != nil {
+			return err
+		}
+		return answeredRefusal(response)
 	case "files":
 		response, err := requestMultipart(http.MethodPost, base+"/files", map[string]string{
 			"target_path": option(args, "target_path", "/app/data"),
@@ -2045,12 +2479,14 @@ func cmdImports(action string, args parsedArgs) error {
 		if err != nil {
 			return err
 		}
-		return printJSON(response)
+		if err := printJSON(response); err != nil {
+			return err
+		}
+		return answeredRefusal(response)
 	case "cancel":
 		return printRequest(http.MethodDelete, fmt.Sprintf("%s/%s", base, required(args, "import")), nil)
 	default:
-		usage(os.Stderr)
-		return errExit(2)
+		return commandUsage("container", args)
 	}
 }
 
@@ -2073,23 +2509,41 @@ func cmdJobs(action string, args parsedArgs) error {
 		})
 	case "run":
 		job := required(args, "job")
+		previous := ""
+		if args.Bools["wait"] {
+			// The job keeps the state of its last run until the new one is on
+			// record: which run that was is read before this one starts.
+			jobs, err := requestJSON(http.MethodGet, base, nil)
+			if err != nil {
+				return err
+			}
+			if refused, _ := apiRefused(jobs); refused {
+				if err := printJSON(jobs); err != nil {
+					return err
+				}
+				return answeredRefusal(jobs)
+			}
+			previous = strval(scheduledJob(jobs, job)["last_run_at"])
+		}
 		response, err := requestJSON(http.MethodPost, fmt.Sprintf("%s/%s/run", base, job), map[string]any{})
 		if err != nil {
 			return err
 		}
-		if !args.Bools["wait"] {
-			return printJSON(response)
+		if refused, _ := apiRefused(response); refused || !args.Bools["wait"] {
+			if err := printJSON(response); err != nil {
+				return err
+			}
+			return answeredRefusal(response)
 		}
-		return waitForJob(base, job, args, response)
+		return waitForJob(base, job, previous, args, response)
 	case "delete":
 		job := required(args, "job")
-		if err := requireYes(args, "delete scheduled job"); err != nil {
+		if err := requireYes(args, T("delete scheduled job")); err != nil {
 			return err
 		}
 		return printRequest(http.MethodDelete, fmt.Sprintf("%s/%s", base, job), nil)
 	default:
-		usage(os.Stderr)
-		return errExit(2)
+		return commandUsage("container", args)
 	}
 }
 
@@ -2117,7 +2571,7 @@ func cmdCompose(action string, args parsedArgs) error {
 			map[string]any{"compose_yaml": string(data)},
 		)
 	case "apply":
-		if err := requireYes(args, "apply compose import"); err != nil {
+		if err := requireYes(args, T("apply compose import")); err != nil {
 			return err
 		}
 		return printRequest(http.MethodPost,
@@ -2125,18 +2579,21 @@ func cmdCompose(action string, args parsedArgs) error {
 			map[string]any{"compose_yaml": string(data), "confirm": true},
 		)
 	default:
-		usage(os.Stderr)
-		return errExit(2)
+		return commandUsage("container", args)
 	}
 }
 
 func cmdObjectStorage(args parsedArgs) error {
 	if len(args.Positionals) < 2 {
-		usage(os.Stderr)
-		return errExit(2)
+		return commandUsage("object-storage", args)
 	}
 	resource := args.Positionals[0]
 	action := args.Positionals[1]
+	// Commands that live in their own file (object_storage_more.go): buckets
+	// create/update/retry and access-keys list.
+	if handled, err := objectStorageExtra(resource, action, args); handled {
+		return err
+	}
 	account := resolveAccount(args)
 	switch resource {
 	case "buckets":
@@ -2144,17 +2601,12 @@ func cmdObjectStorage(args parsedArgs) error {
 		switch action {
 		case "list":
 			return printRequest(http.MethodGet, bucketsBase, nil)
-		case "create":
-			return printRequest(http.MethodPost, bucketsBase, map[string]any{
-				"name":       required(args, "name"),
-				"visibility": option(args, "visibility", "private"),
-			})
 		case "usage":
 			bucket := required(args, "bucket")
 			return printRequest(http.MethodGet, fmt.Sprintf("%s/%s/usage", bucketsBase, bucket), nil)
 		case "delete":
 			bucket := required(args, "bucket")
-			if err := requireYes(args, "delete object storage bucket"); err != nil {
+			if err := requireYes(args, T("delete object storage bucket")); err != nil {
 				return err
 			}
 			return printRequest(http.MethodDelete, fmt.Sprintf("%s/%s", bucketsBase, bucket), nil)
@@ -2172,7 +2624,7 @@ func cmdObjectStorage(args parsedArgs) error {
 			return printRequest(http.MethodPost, fmt.Sprintf("%s/%s/rotate", keysBase, key), map[string]any{})
 		case "revoke":
 			key := required(args, "key")
-			if err := requireYes(args, "revoke access key"); err != nil {
+			if err := requireYes(args, T("revoke access key")); err != nil {
 				return err
 			}
 			return printRequest(http.MethodDelete, fmt.Sprintf("%s/%s", keysBase, key), nil)
@@ -2189,14 +2641,20 @@ func cmdObjectStorage(args parsedArgs) error {
 			})
 		case "delete":
 			binding := required(args, "binding")
-			if err := requireYes(args, "delete object storage binding"); err != nil {
+			if err := requireYes(args, T("delete object storage binding")); err != nil {
 				return err
 			}
 			return printRequest(http.MethodDelete, fmt.Sprintf("%s/%s", bindingsBase, binding), nil)
 		}
 	}
-	usage(os.Stderr)
-	return errExit(2)
+	return commandUsage("object-storage", args)
+}
+
+// refusedForGood reports a refusal that asking again does not change: signed
+// out, not allowed, not found. A busy or failing server is asked again.
+func refusedForGood(resp map[string]any) bool {
+	status := httpStatusOf(resp)
+	return status >= 400 && status < 500 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests
 }
 
 func waitForApp(base string, args parsedArgs) error {
@@ -2209,6 +2667,10 @@ func waitForApp(base string, args parsedArgs) error {
 		response, err := requestJSON(http.MethodGet, base+"/status", nil)
 		if err != nil {
 			return err
+		}
+		if refusedForGood(response) {
+			_ = printJSON(response)
+			return answeredRefusal(response)
 		}
 		last = response
 		current := appStatus(response)
@@ -2245,7 +2707,19 @@ func waitForApp(base string, args parsedArgs) error {
 	return errExit(1)
 }
 
-func waitForJob(base, job string, args parsedArgs, first map[string]any) error {
+// scheduledJob finds one job in the answer of the jobs list (nil: not there).
+func scheduledJob(jobs map[string]any, uuid string) map[string]any {
+	for _, item := range arrayMap(jobs["scheduled_jobs"]) {
+		if strval(item["uuid"]) == uuid {
+			return item
+		}
+	}
+	return nil
+}
+
+// waitForJob waits for the run just asked for: the job's last_run_at must have
+// moved on from previous, or the state it shows is still the run before.
+func waitForJob(base, job, previous string, args parsedArgs, first map[string]any) error {
 	timeout := intOption(args, "timeout", 180)
 	interval := intOption(args, "interval", 5)
 	deadline := time.Now().Add(time.Duration(timeout) * time.Second)
@@ -2255,17 +2729,19 @@ func waitForJob(base, job string, args parsedArgs, first map[string]any) error {
 		if err != nil {
 			return err
 		}
+		if refusedForGood(response) {
+			_ = printJSON(response)
+			return answeredRefusal(response)
+		}
 		last = response
-		for _, item := range arrayMap(response["scheduled_jobs"]) {
-			if fmt.Sprint(item["uuid"]) != job {
-				continue
-			}
-			status := fmt.Sprint(item["status"])
-			if status == "failed" {
+		if item := scheduledJob(response, job); item != nil {
+			ran := strval(item["last_run_at"])
+			switch status := strval(item["status"]); {
+			case ran == "" || ran == previous || status == "running":
+			case status == "failed":
 				_ = printJSON(map[string]any{"status": false, "message": "Scheduled job failed.", "scheduled_job": item})
 				return errExit(1)
-			}
-			if item["last_run_at"] != nil && status != "running" {
+			default:
 				return printJSON(map[string]any{
 					"status":        true,
 					"message":       "Scheduled job run reached a terminal API state.",
@@ -2288,7 +2764,7 @@ func requestJSON(method, path string, payload map[string]any) (map[string]any, e
 func requestJSONWithHeaders(method, path string, payload map[string]any, headers map[string]string) (map[string]any, error) {
 	cfg := readConfig()
 	if cfg.Token == "" {
-		return nil, errExitMessage(2, "Missing token. Run: cdnctl login (opens a browser; add --password-login for email+password)")
+		return nil, errExitMessage(2, T("Missing token. Run: cdnctl login (opens a browser; add --password-login for email+password)"))
 	}
 	return requestJSONWithConfig(cfg, method, path, payload, true, headers)
 }
@@ -2330,7 +2806,7 @@ func requestMultipart(method, path string, fields map[string]string, fileField, 
 func requestMultipartTimeout(method, path string, fields map[string]string, fileField, filePath string, timeout time.Duration) (map[string]any, error) {
 	cfg := readConfig()
 	if cfg.Token == "" {
-		return nil, errExitMessage(2, "Missing token. Run: cdnctl login (opens a browser; add --password-login for email+password)")
+		return nil, errExitMessage(2, T("Missing token. Run: cdnctl login (opens a browser; add --password-login for email+password)"))
 	}
 	file, err := os.Open(filePath)
 	if err != nil {
@@ -2389,12 +2865,36 @@ func doRequestTimeout(req *http.Request, timeout time.Duration) (map[string]any,
 	return decoded, nil
 }
 
+// printRequest sends one request and prints the API's answer as JSON. The
+// answer is printed whatever it says; the exit code then tells a script whether
+// the API did what was asked: 1 when it refused (apiRefused in registry.go: an
+// HTTP status of 400 or more, a request that never arrived, or a body status of
+// error, false, fail, failed, warning or confirm), 0 otherwise. Before this rule it
+// returned 0 for every answer, so `cdnctl purge ... && deploy` went on after a
+// refused purge.
 func printRequest(method, path string, payload map[string]any) error {
 	response, err := requestJSON(method, path, payload)
 	if err != nil {
 		return err
 	}
-	return printJSON(response)
+	if err := printJSON(response); err != nil {
+		return err
+	}
+	return answeredRefusal(response)
+}
+
+// answeredRefusal is the exit of a command that has printed the API's answer:
+// 0 unless the API refused. The answer holds the reason; only an ended session
+// needs a word on stderr, because the API's text does not say what to do.
+func answeredRefusal(response map[string]any) error {
+	refused, reason := apiRefused(response)
+	switch {
+	case !refused:
+		return nil
+	case sessionEnded(response):
+		return errExitMessage(1, reason)
+	}
+	return errExit(1)
 }
 
 // marshalIndentNoHTMLEscape renders JSON for a terminal, not a browser. The
@@ -2413,6 +2913,7 @@ func marshalIndentNoHTMLEscape(v any) ([]byte, error) {
 }
 
 func printJSON(payload map[string]any) error {
+	jsonAnswered = true
 	data, err := marshalIndentNoHTMLEscape(payload)
 	if err != nil {
 		return err
@@ -2514,11 +3015,16 @@ func endpoint(cfg config, path string) string {
 	return strings.TrimRight(cfg.Endpoint, "/") + "/api/" + p
 }
 
+// exitProcess ends the program from the few helpers that do so in the middle of
+// a command (required, resolveAccount, intOption). A test replaces it to see
+// such an ending instead of dying with it.
+var exitProcess = os.Exit
+
 func required(args parsedArgs, key string) string {
 	value := option(args, key, "")
 	if value == "" || value == "true" {
-		fmt.Fprintf(os.Stderr, "Missing required --%s\n", strings.ReplaceAll(key, "_", "-"))
-		os.Exit(2)
+		fmt.Fprintf(os.Stderr, T("Missing required --%s.")+"\n", strings.ReplaceAll(key, "_", "-"))
+		exitProcess(2)
 	}
 	return value
 }
@@ -2587,17 +3093,36 @@ func runStty(tty *os.File, arg string) error {
 // return errors, e.g. cp, so a missing account is a normal error, not a hard
 // exit that would abort tests).
 func resolveAccountE(args parsedArgs) (string, error) {
-	if value := option(args, "account", ""); value != "" && value != "true" {
-		return value, checkAccountID(value)
+	value, given, err := accountFlag(args)
+	if err != nil {
+		return "", err
+	}
+	if given {
+		return value, nil
 	}
 	if account := readConfig().Account; account != "" {
 		if err := checkAccountID(account); err != nil {
 			return "", err
 		}
-		fmt.Fprintf(os.Stderr, "(using saved account %s)\n", account)
+		fmt.Fprintf(os.Stderr, T("(using saved account %s)")+"\n", account)
 		return account, nil
 	}
-	return "", errExitMessage(2, "No account selected. Pass --account <uuid>, or pick one once with: cdnctl accounts use <uuid>")
+	return "", errExitMessage(2, T("No account selected. Pass --account <uuid>, or pick one once with: cdnctl accounts use <uuid>"))
+}
+
+// accountFlag reads --account. A flag that is there without a value is an
+// error, not the saved account: `--account "$ACCOUNT"` with an empty variable
+// must not act on another account.
+func accountFlag(args parsedArgs) (value string, given bool, err error) {
+	raw, given := args.Options["account"]
+	if !given {
+		return "", false, nil
+	}
+	value = strings.TrimSpace(raw)
+	if value == "" || value == "true" {
+		return "", true, errExitMessage(2, T("--account needs a value: the account's UUID. Leave the flag out to use the saved account. Nothing was sent."))
+	}
+	return value, true, checkAccountID(value)
 }
 
 func resolveAccount(args parsedArgs) string {
@@ -2607,10 +3132,10 @@ func resolveAccount(args parsedArgs) string {
 			if exit.message != "" {
 				fmt.Fprintln(os.Stderr, exit.message)
 			}
-			os.Exit(exit.code)
+			exitProcess(exit.code)
 		}
 		fmt.Fprintln(os.Stderr, err.Error())
-		os.Exit(2)
+		exitProcess(2)
 	}
 	return account
 }
@@ -2636,8 +3161,8 @@ func nullableIntOption(args parsedArgs, key string) any {
 	}
 	i, err := strconv.Atoi(value)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "--%s must be an integer\n", strings.ReplaceAll(key, "_", "-"))
-		os.Exit(2)
+		fmt.Fprintf(os.Stderr, T("--%s must be a whole number")+"\n", strings.ReplaceAll(key, "_", "-"))
+		exitProcess(2)
 	}
 	return i
 }
@@ -2649,8 +3174,8 @@ func intOption(args parsedArgs, key string, fallback int) int {
 	}
 	i, err := strconv.Atoi(value)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "--%s must be an integer\n", strings.ReplaceAll(key, "_", "-"))
-		os.Exit(2)
+		fmt.Fprintf(os.Stderr, T("--%s must be a whole number")+"\n", strings.ReplaceAll(key, "_", "-"))
+		exitProcess(2)
 	}
 	return i
 }
@@ -2709,10 +3234,11 @@ func emptyToNil(value string) any {
 
 // requireYes returns an errExit(2) error if --yes was not supplied.  Use this
 // before any destructive (delete / revoke) API call so the user must opt in
-// explicitly.  Callers must propagate the returned error immediately.
+// explicitly.  Callers must propagate the returned error immediately. what is
+// already translated: T("delete a certificate").
 func requireYes(args parsedArgs, what string) error {
 	if !args.Bools["yes"] {
-		fmt.Fprintf(os.Stderr, "Refusing to %s without --yes. This operation is destructive; re-run with --yes to confirm.\n", what)
+		fmt.Fprintf(os.Stderr, T("Refusing to %s without --yes. This operation is destructive; re-run with --yes to confirm.")+"\n", what)
 		return errExit(2)
 	}
 	return nil
@@ -2768,6 +3294,9 @@ func arrayMap(value any) []map[string]any {
 type exitError struct {
 	code    int
 	message string
+	// answer is the API's refusal behind the message, for a caller that asked
+	// for JSON (runChecked).
+	answer map[string]any
 }
 
 func (e exitError) Error() string {
@@ -2780,6 +3309,12 @@ func errExit(code int) error {
 
 func errExitMessage(code int, message string) error {
 	return exitError{code: code, message: message}
+}
+
+// errExitAnswer is errExitMessage for a refusal of the API that has not been
+// printed: runChecked prints the answer when JSON was asked for.
+func errExitAnswer(code int, message string, answer map[string]any) error {
+	return exitError{code: code, message: message, answer: answer}
 }
 
 func isExitError(err error) (exitError, bool) {

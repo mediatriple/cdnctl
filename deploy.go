@@ -417,19 +417,22 @@ func cmdDeploy(args parsedArgs) error {
 	return nil
 }
 
+// requiredAccount is resolveAccount for the commands whose first line tells
+// which saved account they are about to use.
 func requiredAccount(args parsedArgs) (string, error) {
-	if acct := option(args, "account", ""); acct != "" {
-		return acct, checkAccountID(acct)
+	account, given, err := accountFlag(args)
+	if err != nil || given {
+		return account, err
 	}
-	cfg := readConfig()
-	if cfg.Account != "" {
-		if err := checkAccountID(cfg.Account); err != nil {
-			return "", err
-		}
-		fmt.Printf(T("(saved account: %s)\n"), cfg.Account)
-		return cfg.Account, nil
+	account = readConfig().Account
+	if account == "" {
+		return "", errExitMessage(2, T("No account selected. Pass --account <uuid>, or save a default with: cdnctl accounts use <uuid>"))
 	}
-	return "", errExitMessage(2, "--account gerekli (ya da: cdnctl accounts use <uuid>)")
+	if err := checkAccountID(account); err != nil {
+		return "", err
+	}
+	fmt.Fprintf(os.Stderr, T("(saved account: %s)\n"), account)
+	return account, nil
 }
 
 func findAppByName(account, name string) string {

@@ -22,7 +22,7 @@ func gzLines(lines ...string) string {
 }
 
 func logLine(ts, ip, method, uri string, status int) string {
-	return fmt.Sprintf(`{"ts":"%s","edge":"185.70.97.9","client_ip":"%s","method":"%s","scheme":"https","host":"www.example.com","uri":"%s","protocol":"HTTP/2.0","status":%d,"bytes":10,"cache":"HIT","country":"TR","asn":1}`, ts, ip, method, uri, status)
+	return fmt.Sprintf(`{"ts":"%s","edge":"192.0.2.9","client_ip":"%s","method":"%s","scheme":"https","host":"www.example.com","uri":"%s","protocol":"HTTP/2.0","status":%d,"bytes":10,"cache":"HIT","country":"TR","asn":1}`, ts, ip, method, uri, status)
 }
 
 // TestLogsGrepDownloadsOnlyTheWindowAndFiltersLines: three 5-minute files around a

@@ -24,9 +24,13 @@ import (
 // equivalent to offer. The fix for a false positive, an exception for that rule on that
 // path, was panel-only too, which left the triage one browser trip short of done.
 func cmdWaf(args parsedArgs) error {
+	bothJSONForms(args)
 	if len(args.Positionals) > 0 {
 		switch args.Positionals[0] {
 		case "logs":
+			if len(args.Positionals) > 1 && args.Positionals[1] == "export" {
+				return cmdWafLogsExport(args)
+			}
 			return cmdWafLogs(args)
 		case "show":
 			return cmdWafShow(args)
@@ -36,10 +40,21 @@ func cmdWaf(args parsedArgs) error {
 			return cmdWafExempt(args)
 		case "exclusions":
 			return cmdWafExclusions(args)
+		case "status":
+			return cmdWafStatus(args)
+		case "on":
+			return cmdWafSwitch(args, true)
+		case "off":
+			return cmdWafSwitch(args, false)
+		case "mode":
+			return cmdWafMode(args)
+		case "methods":
+			return cmdWafMethods(args)
+		case "bot-check":
+			return cmdWafBotCheck(args)
 		}
 	}
-	usage(os.Stderr)
-	return errExit(2)
+	return commandUsage("waf", args)
 }
 
 // wafSwitches are the waf flags that never take a value (parseArgsWithSwitches).
@@ -84,39 +99,36 @@ func cmdWafLogs(args parsedArgs) error {
 	switch rangeValue {
 	case "1h", "1d", "7d", "30d":
 	default:
-		return errExitMessage(2, "usage: cdnctl waf logs [--range 1h|1d|7d|30d]")
+		return platformUsage("cdnctl waf logs [--range 1h|1d|7d|30d] [--account <uuid>] [--format table|json]")
 	}
 
-	resp, err := requestJSON(http.MethodGet, "accounts/"+account+"/waf/logs?range="+rangeValue, nil)
+	resp, err := platformGet("accounts/"+account+"/waf/logs?range="+rangeValue, T("The WAF log could not be read: %s"))
 	if err != nil {
 		return err
 	}
-
 	if option(args, "format", "table") == "json" {
 		return printJSON(resp)
 	}
-
-	if message := strval(resp["message"]); message != "" && resp["aggregations"] == nil {
-		fmt.Fprintln(os.Stderr, message)
-		return errExit(1)
+	if resp["aggregations"] == nil {
+		return errExitMessage(1, fmt.Sprintf(T("The WAF log could not be read: %s"), terminalSafe(firstString(resp, "message", T("unexpected response from the API")))))
 	}
 
-	fmt.Fprintf(os.Stderr, "Range: %s   matched requests: %s\n\n", rangeValue, strval(resp["detail_total"]))
+	fmt.Fprintf(os.Stderr, T("Range: %s   matched requests: %s")+"\n\n", rangeValue, strval(resp["detail_total"]))
 
 	aggregations, _ := resp["aggregations"].(map[string]any)
 	// Reported in the order a person actually triages: what was hit, from where, by whom.
 	for _, section := range []struct{ key, title string }{
-		{"attack_types", "RULE"},
-		{"countries", "COUNTRY"},
-		{"client_ips", "CLIENT IP"},
-		{"response_codes", "STATUS"},
+		{"attack_types", T("RULE")},
+		{"countries", T("COUNTRY")},
+		{"client_ips", T("CLIENT IP")},
+		{"response_codes", T("STATUS")},
 	} {
 		bucket, _ := aggregations[section.key].(map[string]any)
 		items, _ := bucket["buckets"].([]any)
 		if len(items) == 0 {
 			continue
 		}
-		fmt.Fprintf(os.Stderr, "%-40s  %s\n", section.title, "COUNT")
+		fmt.Fprintf(os.Stderr, "%-40s  %s\n", section.title, T("COUNT"))
 		for _, raw := range items {
 			item, ok := raw.(map[string]any)
 			if !ok {
@@ -214,6 +226,10 @@ func wafEventLookup(account, ref string) (resp map[string]any, event map[string]
 	// reader looking for a cause that is not there.
 	status := httpStatusOf(resp)
 	found, answered := resp["found"].(bool)
+	if sessionEnded(resp) {
+		_, reason := apiRefused(resp)
+		return resp, nil, reason, nil
+	}
 	if status >= 400 || !answered {
 		fallback := T("unexpected response from the API")
 		if status >= 400 {
@@ -233,6 +249,7 @@ const wafExemptUsage = "usage: cdnctl waf exempt <ref> [--account <uuid>] [--rul
 
 // wafExclusionsUsage is what `waf exclusions` prints for a malformed call.
 const wafExclusionsUsage = "usage: cdnctl waf exclusions list [--account <uuid>] [--format table|json]\n" +
+	"       cdnctl waf exclusions add --rule <id> --path <path> [--prefix] [--field <field>] [--note <text>] [--dry-run] [--account <uuid>] [--format table|json]\n" +
 	"       cdnctl waf exclusions rm <id> [--account <uuid>] [--format table|json] --yes"
 
 // wafExclusionIDPattern is an exception's id, as `waf exclusions list` prints it.
@@ -756,6 +773,9 @@ func cmdWafExclusions(args parsedArgs) error {
 		action = args.Positionals[1]
 	}
 	format := option(args, "format", "table")
+	if action == "add" {
+		return cmdWafExclusionsAdd(args)
+	}
 	if (action != "list" && action != "rm") || (format != "table" && format != "json") {
 		return errExitMessage(2, wafExclusionsUsage)
 	}
@@ -770,7 +790,7 @@ func cmdWafExclusions(args parsedArgs) error {
 			return errExitMessage(2, wafExclusionsUsage)
 		}
 		id = args.Positionals[2]
-		if err := requireYes(args, "remove a WAF exception"); err != nil {
+		if err := requireYes(args, T("remove a WAF exception")); err != nil {
 			return err
 		}
 	}
@@ -906,6 +926,10 @@ func renderWafExclusion(w io.Writer, exclusion map[string]any) {
 // wafAPIError is the exit for a call the API refused or failed: its own message, in the
 // reader's language where it has one, else the HTTP status.
 func wafAPIError(resp map[string]any) error {
+	if sessionEnded(resp) {
+		_, reason := apiRefused(resp)
+		return errExitMessage(1, reason)
+	}
 	fallback := T("unexpected response from the API")
 	if status := httpStatusOf(resp); status >= 400 {
 		fallback = fmt.Sprintf("HTTP %d", status)

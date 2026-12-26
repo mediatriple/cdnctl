@@ -355,6 +355,9 @@ func cmdAcmeToken(args parsedArgs) error {
 		token, _ := resp["token"].(string)
 		if !acmeSucceeded(resp) || token == "" {
 			_ = printJSON(resp)
+			if sessionEnded(resp) {
+				return answeredRefusal(resp)
+			}
 			return errExit(1)
 		}
 		fmt.Println(T("ACME token (shown ONCE — save it now):"))

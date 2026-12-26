@@ -125,12 +125,50 @@ func localTargetFor(dst, remotePath string) string {
 	return dst
 }
 
+// localInside reports whether a target lies in the working directory once the
+// links on the way are followed. What cannot be told counts as outside.
+func localInside(target string) bool {
+	here, err := os.Getwd()
+	if err != nil {
+		return false
+	}
+	if here, err = filepath.EvalSymlinks(here); err != nil {
+		return false
+	}
+	full, err := filepath.Abs(target)
+	if err != nil {
+		return false
+	}
+	// The part that exists is resolved; the rest is folders the download makes.
+	rest := ""
+	for {
+		resolved, err := filepath.EvalSymlinks(full)
+		if err == nil {
+			full = filepath.Join(resolved, rest)
+			break
+		}
+		if _, linked := os.Lstat(full); linked == nil {
+			return false // a link that leads nowhere yet
+		}
+		parent := filepath.Dir(full)
+		if parent == full {
+			return false
+		}
+		rest, full = filepath.Join(filepath.Base(full), rest), parent
+	}
+	rel, err := filepath.Rel(here, full)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
 // writeDownloaded writes through a temporary file in the target directory and
 // renames it into place, so an interrupted download never leaves half a file
-// where a whole one used to be. The result is 0644: CreateTemp makes 0600, and a
-// file nobody else can read is not what anyone downloading a site file expects.
+// where a whole one used to be. A new file is 0644: CreateTemp makes 0600, and a
+// file nobody else can read is not what anyone downloading a site file expects. A
+// replaced one keeps its permissions, or a private file would become readable.
 func writeDownloaded(target string, data []byte, force bool) error {
+	mode := os.FileMode(0o644)
 	if info, err := os.Stat(target); err == nil {
+		mode = info.Mode().Perm()
 		if info.IsDir() {
 			return fmt.Errorf("%s is a directory", target)
 		}
@@ -157,7 +195,7 @@ func writeDownloaded(target string, data []byte, force bool) error {
 		cleanup()
 		return fmt.Errorf("cannot write %s: %w", target, err)
 	}
-	if err := os.Chmod(tmpName, 0o644); err != nil {
+	if err := os.Chmod(tmpName, mode); err != nil {
 		cleanup()
 		return fmt.Errorf("cannot set permissions on %s: %w", target, err)
 	}

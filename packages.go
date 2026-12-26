@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"net/http"
 	"os"
 )
 
@@ -23,13 +22,12 @@ func cmdPackages(args parsedArgs) error {
 	case "list":
 		return cmdPackagesList(args)
 	default:
-		usage(os.Stderr)
-		return errExit(2)
+		return commandUsage("packages", args)
 	}
 }
 
 func cmdPackagesList(args parsedArgs) error {
-	resp, err := requestJSON(http.MethodGet, "accounts", nil)
+	resp, err := platformGet("accounts", T("The paid packages could not be read: %s"))
 	if err != nil {
 		return err
 	}
@@ -37,27 +35,30 @@ func cmdPackagesList(args parsedArgs) error {
 	// The endpoint returns only this user's paid, unassigned orders — its query is
 	// literally "no account_packages row". --owned says that out loud for anyone
 	// reading a script; there is no other set to ask for, so it changes nothing.
-	list, _ := resp["account_packages"].([]any)
+	list, ok := resp["account_packages"].([]any)
+	if !ok {
+		return errExitAnswer(1, fmt.Sprintf(T("The paid packages could not be read: %s"), T("unexpected response from the API")), resp)
+	}
 
 	if option(args, "format", "table") == "json" {
 		return printJSON(map[string]any{"account_packages": list})
 	}
 
 	if len(list) == 0 {
-		fmt.Fprintln(os.Stderr, "No paid package is waiting to be assigned.")
-		fmt.Fprintln(os.Stderr, "Every package you have bought is already attached to an account.")
+		fmt.Fprintln(os.Stderr, T("No paid package is waiting to be assigned."))
+		fmt.Fprintln(os.Stderr, T("Every package you have bought is already attached to an account."))
 		return nil
 	}
 
-	fmt.Fprintf(os.Stderr, "%-10s  %-30s  %-12s  %s\n", "ID", "PACKAGE", "BANDWIDTH", "PLATFORM")
+	fmt.Fprintf(os.Stderr, "%-10s  %-30s  %-12s  %s\n", "ID", T("PACKAGE"), T("BANDWIDTH"), T("PLATFORM"))
 	for _, item := range list {
 		pkg, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
-		platform := "no"
+		platform := T("no")
 		if enabled, ok := pkg["managed_platform_enabled"].(float64); ok && enabled == 1 {
-			platform = "yes"
+			platform = T("yes")
 		}
 		fmt.Printf("%-10s  %-30s  %-12s  %s\n",
 			strval(pkg["id"]), strval(pkg["package_name"]), strval(pkg["bandwidth"]), platform)
@@ -65,6 +66,6 @@ func cmdPackagesList(args parsedArgs) error {
 
 	// The ID column is a user_orders row, not a packages row — the API returns both
 	// and picking the wrong one fails with a message that does not say which.
-	fmt.Fprintln(os.Stderr, "\nThe ID column is the value other commands and guides call PAID_PACKAGE_ID.")
+	fmt.Fprintln(os.Stderr, "\n"+T("The ID column is the value other commands and guides call PAID_PACKAGE_ID."))
 	return nil
 }

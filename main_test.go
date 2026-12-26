@@ -378,8 +378,8 @@ func TestUsageDocumentsTheDeployWaitAndManifestAddons(t *testing.T) {
 }
 
 func TestVersionIs0411(t *testing.T) {
-	if version != "0.41.2" {
-		t.Fatalf("expected version 0.41.2, got %s", version)
+	if version != "0.42.0" {
+		t.Fatalf("expected version 0.42.0, got %s", version)
 	}
 }
 
@@ -580,7 +580,8 @@ func TestLogoutClearsSessionKeepsEndpoint(t *testing.T) {
 	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	seed := `{"endpoint":"https://cdn.example","token":"secret-token","account":"acc-123","email":"me@example.com"}`
+	server := logoutFake(t, nil)
+	seed := `{"endpoint":"` + server + `","token":"secret-token","account":"acc-123","email":"me@example.com"}`
 	cfgFile := filepath.Join(cfgDir, "config.json")
 	if err := os.WriteFile(cfgFile, []byte(seed), 0o600); err != nil {
 		t.Fatal(err)
@@ -604,7 +605,7 @@ func TestLogoutClearsSessionKeepsEndpoint(t *testing.T) {
 	if cfg.Token != "" || cfg.Account != "" || cfg.Email != "" {
 		t.Fatalf("logout did not clear session: %+v", cfg)
 	}
-	if cfg.Endpoint != "https://cdn.example" {
+	if cfg.Endpoint != server {
 		t.Fatalf("logout should keep the endpoint, got %q", cfg.Endpoint)
 	}
 }
@@ -1390,8 +1391,9 @@ func TestLogoutClearsEveryConfigSource(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write(configPath(), `{"endpoint":"https://cdn.com.tr","token":"current","email":"a@b.c","account":"acc"}`)
-	write(legacyConfigPath(), `{"endpoint":"https://cdn.com.tr","token":"legacy","email":"old@b.c"}`)
+	server := logoutFake(t, nil)
+	write(configPath(), `{"endpoint":"`+server+`","token":"current","email":"a@b.c","account":"acc"}`)
+	write(legacyConfigPath(), `{"endpoint":"`+server+`","token":"legacy","email":"old@b.c"}`)
 
 	if _, err := captureStdout(func() error { return cmdLogout(parsedArgs{}) }); err != nil {
 		t.Fatalf("cmdLogout: %v", err)

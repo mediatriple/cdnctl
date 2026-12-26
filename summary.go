@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"os"
 	"strings"
 )
 
@@ -17,16 +16,7 @@ import (
 // working untouched. --json forces the payload even on a terminal.
 
 // wantsJSON reports whether the caller should receive the raw payload.
-func wantsJSON(args parsedArgs) bool {
-	if args.Bools["json"] {
-		return true
-	}
-	info, err := os.Stdout.Stat()
-	if err != nil {
-		return true
-	}
-	return (info.Mode() & os.ModeCharDevice) == 0
-}
+func wantsJSON(args parsedArgs) bool { return platformJSON(args) }
 
 // printAppSummary renders one container app as the few lines a person asked for.
 func printAppSummary(payload map[string]any) {

@@ -17,7 +17,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"strings"
 )
@@ -80,7 +79,7 @@ var mcpTools = []mcpTool{
 	},
 	{
 		Name:        "entitlement",
-		Description: "Whether the logged-in account has a container-platform package (needed to deploy). If missing, direct the human to the returned purchase URL — payment happens in the browser on cdn.com.tr.",
+		Description: "Whether the logged-in account has a container-platform package (needed to deploy). If missing, direct the human to the returned purchase URL — payment happens in the browser on cdn.com.tr. Read-only.",
 		InputSchema: objSchema(map[string]any{}),
 	},
 	{
@@ -95,14 +94,14 @@ var mcpTools = []mcpTool{
 	},
 	{
 		Name:        "apps_list",
-		Description: "List the account's container apps with their status.",
+		Description: "List the account's container apps with their status. Read-only.",
 		InputSchema: objSchema(map[string]any{
 			"account": map[string]any{"type": "string", "description": "Account UUID (default: the saved account)"},
 		}),
 	},
 	{
 		Name:        "app_show",
-		Description: "Full status of one container app (domain, runtime status, image).",
+		Description: "Full status of one container app (domain, runtime status, image). Read-only.",
 		InputSchema: objSchema(map[string]any{
 			"account": map[string]any{"type": "string", "description": "Account UUID (default: the saved account)"},
 			"app":     map[string]any{"type": "string", "description": "App UUID"},
@@ -149,7 +148,7 @@ func mcpAccount(a mcpArgs) (string, *rpcError) {
 	}
 	if account != "" {
 		if !accountIDPattern.MatchString(account) {
-			return "", &rpcError{Code: -32602, Message: "account must be an account's UUID. Nothing was sent."}
+			return "", &rpcError{Code: -32602, Message: "account must be an account's UUID (accounts_list shows them). Nothing was sent."}
 		}
 		return account, nil
 	}
@@ -163,23 +162,30 @@ func mcpCallTool(name string, a mcpArgs) (any, *rpcError) {
 	}
 	switch name {
 	case "project_info":
-		return map[string]any{"project": detectProject(dir), "agents": detectAgents(dir)}, nil
+		return map[string]any{"succeeded": true, "output": map[string]any{"project": detectProject(dir), "agents": detectAgents(dir)}}, nil
 	case "check":
 		findings := runChecks(dir)
-		return map[string]any{
+		return map[string]any{"succeeded": true, "output": map[string]any{
 			"findings": findings,
 			"errors":   countSeverity(findings, "error"),
 			"warnings": countSeverity(findings, "warning"),
 			"verdict":  map[bool]string{true: "fix errors before deploying", false: "ok to deploy"}[hasErrors(findings)],
-		}, nil
+		}}, nil
 	case "entitlement":
 		ent := checkEntitlement()
+		if !ent.LoggedIn || ent.CheckError != "" {
+			reason := ent.CheckError
+			if !ent.LoggedIn {
+				reason = "Not signed in, or the session has ended: ask the user to run `cdnctl login`. Whether they have a package is not known."
+			}
+			return map[string]any{"succeeded": false, "error": reason}, &rpcError{Code: -32000, Message: reason}
+		}
 		out := map[string]any{"entitlement": ent}
 		if !ent.PlatformEnabled {
 			out["purchase_url"] = buyNowURL(readConfig().Endpoint)
 			out["note"] = "Payment happens in the browser on cdn.com.tr; poll this tool afterwards — it flips to enabled automatically."
 		}
-		return out, nil
+		return map[string]any{"succeeded": true, "output": out}, nil
 	case "deploy":
 		account, rerr := mcpAccount(a)
 		if rerr != nil {
@@ -195,29 +201,13 @@ func mcpCallTool(name string, a mcpArgs) (any, *rpcError) {
 		case health != "":
 			parsed.Options["healthcheck"] = health
 		}
-		out, err := captureStdout(func() error { return cmdDeploy(parsed) })
-		result := map[string]any{"log": out, "succeeded": err == nil}
-		if err != nil {
-			// An exit carrying a message is the instruction the caller needs
-			// (e.g. which health-check flag to choose); a bare exit has said
-			// everything in the log already.
-			if exit, ok := isExitError(err); !ok {
-				result["error"] = err.Error()
-			} else if exit.message != "" {
-				result["error"] = exit.message
-			}
-		}
-		return result, nil
+		return mcpRun(func() error { return cmdDeploy(parsed) })
 	case "apps_list":
 		account, rerr := mcpAccount(a)
 		if rerr != nil {
 			return nil, rerr
 		}
-		resp, err := requestJSON(http.MethodGet, fmt.Sprintf("accounts/%s/platform/container/apps", account), nil)
-		if err != nil {
-			return nil, &rpcError{Code: -32000, Message: err.Error()}
-		}
-		return resp, nil
+		return mcpRunLine([]string{"container", "apps", "list", "--account=" + account, "--json"})
 	case "app_show":
 		account, rerr := mcpAccount(a)
 		if rerr != nil {
@@ -229,11 +219,7 @@ func mcpCallTool(name string, a mcpArgs) (any, *rpcError) {
 		if !resourceIDPattern.MatchString(a.App) {
 			return nil, &rpcError{Code: -32602, Message: "app must be an app's UUID (apps_list shows them). Nothing was sent."}
 		}
-		resp, err := requestJSON(http.MethodGet, fmt.Sprintf("accounts/%s/platform/container/apps/%s", account, a.App), nil)
-		if err != nil {
-			return nil, &rpcError{Code: -32000, Message: err.Error()}
-		}
-		return resp, nil
+		return mcpRunLine([]string{"container", "apps", "show", "--account=" + account, "--app=" + a.App, "--json"})
 	}
 	return nil, &rpcError{Code: -32601, Message: "unknown tool: " + name}
 }
@@ -265,28 +251,46 @@ func cmdMcp(_ parsedArgs) error {
 		case "ping":
 			rpcReply(out, req.ID, map[string]any{}, nil)
 		case "tools/list":
-			rpcReply(out, req.ID, map[string]any{"tools": mcpTools}, nil)
+			rpcReply(out, req.ID, map[string]any{"tools": allMcpTools()}, nil)
 		case "tools/call":
 			var params struct {
-				Name      string  `json:"name"`
-				Arguments mcpArgs `json:"arguments"`
+				Name      string          `json:"name"`
+				Arguments json.RawMessage `json:"arguments"`
 			}
 			if err := json.Unmarshal(req.Params, &params); err != nil {
 				rpcReply(out, req.ID, nil, &rpcError{Code: -32602, Message: "invalid params"})
 				continue
 			}
-			result, rerr := mcpCallTool(params.Name, params.Arguments)
-			if rerr != nil {
-				rpcReply(out, req.ID, map[string]any{
-					"content": []map[string]any{{"type": "text", "text": rerr.Message}},
-					"isError": true,
-				}, nil)
+			// A tool registered from its own file (registry.go) gets its arguments
+			// as decoded JSON; the six built-in tools keep the mcpArgs struct.
+			if reply, found, invalid := callRegisteredMcpTool(params.Name, params.Arguments); found {
+				if invalid != nil {
+					rpcReply(out, req.ID, nil, invalid)
+				} else {
+					rpcReply(out, req.ID, reply, nil)
+				}
 				continue
 			}
-			text, _ := marshalIndentNoHTMLEscape(result)
-			rpcReply(out, req.ID, map[string]any{
-				"content": []map[string]any{{"type": "text", "text": string(text)}},
-			}, nil)
+			args, invalid := mcpDecode(params.Arguments)
+			if invalid != nil {
+				rpcReply(out, req.ID, nil, invalid)
+				continue
+			}
+			for _, tool := range mcpTools {
+				if tool.Name == params.Name {
+					invalid = mcpCheckArguments(tool.InputSchema, args)
+				}
+			}
+			var result any
+			rerr := invalid
+			if rerr == nil {
+				builtinArgs := mcpArgs{
+					Dir: mcpString(args, "dir"), Account: mcpString(args, "account"), Name: mcpString(args, "name"),
+					App: mcpString(args, "app"), Health: mcpString(args, "healthcheck"),
+				}
+				result, rerr = mcpCallTool(params.Name, builtinArgs)
+			}
+			rpcReply(out, req.ID, mcpReply(result, rerr), nil)
 		default:
 			if len(req.ID) > 0 {
 				rpcReply(out, req.ID, nil, &rpcError{Code: -32601, Message: "method not found: " + req.Method})

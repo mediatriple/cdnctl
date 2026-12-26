@@ -18,6 +18,9 @@ func cmdDeployToken(args parsedArgs) error {
 	if len(args.Positionals) >= 1 {
 		action = args.Positionals[0]
 	}
+	if !containsString([]string{"create", "list", "revoke"}, action) {
+		return errExitMessage(2, T("usage: cdnctl deploy-token create|list|revoke"))
+	}
 	account, err := requiredAccount(args)
 	if err != nil {
 		return err
@@ -42,7 +45,13 @@ func cmdDeployToken(args parsedArgs) error {
 			fmt.Println(T("Scope: deploy only (source upload/build + app lifecycle)."))
 			return nil
 		}
-		return printJSONValue(resp)
+		if err := printJSON(resp); err != nil {
+			return err
+		}
+		if err := answeredRefusal(resp); err != nil {
+			return err
+		}
+		return errExit(1) // an answer without the token is no success either
 	case "list":
 		return printRequest(http.MethodGet,
 			fmt.Sprintf("accounts/%s/platform/container/deploy-tokens", account), nil)
@@ -55,6 +64,5 @@ func cmdDeployToken(args parsedArgs) error {
 		return printRequest(http.MethodPost,
 			fmt.Sprintf("accounts/%s/platform/container/deploy-tokens/%s/revoke", account, id), map[string]any{})
 	}
-	fmt.Fprintln(os.Stderr, T("usage: cdnctl deploy-token create|list|revoke"))
-	return errExit(2)
+	return nil
 }

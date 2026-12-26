@@ -86,6 +86,12 @@ func checkFlags(command string, args parsedArgs) error {
 		valid[key] = true
 	}
 
+	if valid["json"] || valid["format"] || containsString(jsonAlways, command) {
+		for _, key := range jsonFlags {
+			valid[key] = true
+		}
+	}
+
 	var unknown []string
 	for key := range args.Options {
 		// "--" alone is a separator, not a flag.

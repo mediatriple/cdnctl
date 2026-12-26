@@ -84,7 +84,7 @@ func TestUnknownFlagSuggestsTheClosest(t *testing.T) {
 	if !strings.Contains(exit.message, "Did you mean: --skip-checks") {
 		t.Fatalf("no suggestion:\n%s", exit.message)
 	}
-	err = run([]string{"whoami", "--bogus"})
+	err = run([]string{"mcp", "--bogus"})
 	exit, _ = isExitError(err)
 	if !strings.Contains(exit.message, "takes no flags") {
 		t.Fatalf("flagless command not said so:\n%s", exit.message)

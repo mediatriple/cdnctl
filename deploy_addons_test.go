@@ -469,7 +469,7 @@ func TestMcpDeployToolCarriesTheAddonSteps(t *testing.T) {
 	if out["succeeded"] != true {
 		t.Fatalf("deploy tool failed: %#v", out)
 	}
-	log, _ := out["log"].(string)
+	log := strval(out["output"]) + "\n" + strval(out["messages"])
 	for _, want := range []string{"→ enabling add-on: redis", "✓ LIVE: https://demo.cdn.com.tr", "Revision   1"} {
 		if !strings.Contains(log, want) {
 			t.Errorf("tool log is missing %q:\n%s", want, log)
@@ -479,7 +479,7 @@ func TestMcpDeployToolCarriesTheAddonSteps(t *testing.T) {
 		t.Fatalf("add-on before deploy: %v", fp.recorded())
 	}
 
-	// A failed revision reaches the agent as succeeded=false with the reason in the log.
+	// A failed revision reaches the agent as succeeded=false with the reason in the output.
 	fp2, _ := newFakePlatform(t)
 	fp2.failsWith = "CrashLoopBackOff: back-off 10s restarting failed container=app"
 	dir2 := deployFixture(t, "name: demo\n")
@@ -491,7 +491,7 @@ func TestMcpDeployToolCarriesTheAddonSteps(t *testing.T) {
 	if out["succeeded"] != false {
 		t.Fatalf("a failed revision must not be reported as success: %#v", out)
 	}
-	if log, _ := out["log"].(string); !strings.Contains(log, "CrashLoopBackOff") || !strings.Contains(log, "cdnctl container apps logs --app app-1") {
+	if log := strval(out["output"]) + "\n" + strval(out["messages"]); !strings.Contains(log, "CrashLoopBackOff") || !strings.Contains(log, "cdnctl container apps logs --app app-1") {
 		t.Errorf("the reason and the logs command must be in the tool log:\n%s", log)
 	}
 
@@ -506,7 +506,7 @@ func TestMcpDeployToolCarriesTheAddonSteps(t *testing.T) {
 		return nil
 	})
 	out, _ = result.(map[string]any)
-	if log, _ := out["log"].(string); out["succeeded"] != true || !strings.Contains(log, `"disabled"`) || !strings.Contains(log, "enable-postgres --app app-1") {
+	if log := strval(out["output"]) + "\n" + strval(out["messages"]); out["succeeded"] != true || !strings.Contains(log, `"disabled"`) || !strings.Contains(log, "enable-postgres --app app-1") {
 		t.Errorf("the add-on warning must reach the agent in the tool log: %#v", out)
 	}
 }

@@ -1451,6 +1451,9 @@ func printAccountSwitchNextStep(dir string) {
 	switch {
 	case !ent.LoggedIn:
 		return
+	case ent.CheckError != "":
+		fmt.Println()
+		fmt.Printf(T("→ Whether this account can deploy could not be checked: %s")+"\n", ent.CheckError)
 	case !ent.PlatformEnabled:
 		fmt.Println()
 		fmt.Println(T("→ This account has no package that includes the container platform. `cdnctl init` shows the detail and your options."))
@@ -1515,6 +1518,13 @@ func checkEntitlement() entitlementState {
 	resp, err := requestJSON(http.MethodGet, "accounts", nil)
 	if err != nil {
 		state.CheckError = err.Error()
+		return state
+	}
+	if refused, reason := apiRefused(resp); refused {
+		// No list of packages came, which is not the same as having none: a
+		// refusal must never send someone to buy what they may already own.
+		state.LoggedIn = httpStatusOf(resp) != http.StatusUnauthorized
+		state.CheckError = reason
 		return state
 	}
 	// account_packages is NOT this account's package — the endpoint returns the
@@ -1802,7 +1812,7 @@ func openDecisions(project projectInfo, ent entitlementState, method string) []d
 		Chosen:   method,
 		Flag:     "--method",
 	}}
-	if ent.LoggedIn && !ent.PlatformEnabled {
+	if ent.LoggedIn && ent.CheckError == "" && !ent.PlatformEnabled {
 		// This decision is deliberately not answerable with a flag: package choice
 		// and payment happen in the browser, on cdn.com.tr, by a human. The agent's
 		// move is to hand over the URL and wait — advertising a --package flag here
@@ -1848,7 +1858,7 @@ func cmdInit(args parsedArgs) error {
 	// Interactive init should not end at "go buy a package and run me again":
 	// open the purchase page and wait right here — the same handshake --wait
 	// always did, now the default whenever a human is at the terminal.
-	if (args.Bools["wait"] || isInteractive()) && report.Entitlement.LoggedIn && !report.Entitlement.PlatformEnabled {
+	if (args.Bools["wait"] || isInteractive()) && report.Entitlement.CheckError == "" && !report.Entitlement.PlatformEnabled {
 		cfg := readConfig()
 		fmt.Println(T("✗ This account has no package that includes the container platform."))
 		fmt.Println(T("  → Purchase: ") + buyNowURL(cfg.Endpoint))
@@ -1914,6 +1924,9 @@ func cmdInit(args parsedArgs) error {
 	case !report.Entitlement.LoggedIn:
 		report.NextSteps = append(report.NextSteps,
 			T("`cdnctl login` — opens the browser: sign in there, or register if you have no account; approving links this terminal. A package purchase also finishes in the browser, and `cdnctl init` resumes afterwards."))
+	case report.Entitlement.CheckError != "":
+		report.NextSteps = append(report.NextSteps,
+			fmt.Sprintf(T("Your packages could not be read: %s. Run `cdnctl init` again; nothing has to be bought before that answer."), report.Entitlement.CheckError))
 	case !report.Entitlement.PlatformEnabled:
 		report.NextSteps = append(report.NextSteps,
 			T("A package that includes the container platform is required: ")+buyNowURL(cfg.Endpoint)+T(" (payment in the browser; then `cdnctl init` again — it continues)"))
@@ -2099,6 +2112,8 @@ func printInitHuman(r initReport) {
 				// that is the line that told a blocked user everything was ready.
 				fmt.Printf(T("Package  : the container platform is not active on this account (unassigned package you own: %s)\n"), r.Entitlement.PackageName)
 			}
+		} else if r.Entitlement.CheckError != "" {
+			fmt.Printf(T("Package  : could not be checked: %s")+"\n", r.Entitlement.CheckError)
 		} else {
 			fmt.Println(T("Package  : ✗ no container platform"))
 		}
@@ -2123,6 +2138,7 @@ func printInitHuman(r initReport) {
 }
 
 func printJSONValue(v any) error {
+	jsonAnswered = true
 	data, err := marshalIndentNoHTMLEscape(v)
 	if err != nil {
 		return err

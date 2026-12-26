@@ -1,7 +1,5 @@
 package main
 
-import "os"
-
 // cmdPush is the Push CDN vocabulary for the file commands.
 //
 // The panel calls this storage "Push CDN" and every guide walks the reader through it
@@ -10,8 +8,7 @@ import "os"
 // rather than a second implementation: it rewrites the verb and hands off.
 func cmdPush(args parsedArgs) error {
 	if len(args.Positionals) < 2 || args.Positionals[0] != "files" {
-		usage(os.Stderr)
-		return errExit(2)
+		return commandUsage("push", args)
 	}
 
 	verb := args.Positionals[1]
@@ -22,8 +19,7 @@ func cmdPush(args parsedArgs) error {
 		"mkdir":  "mkdir",
 	}[verb]
 	if !ok {
-		usage(os.Stderr)
-		return errExit(2)
+		return commandUsage("push", args)
 	}
 
 	forwarded := append([]string{action}, args.Positionals[2:]...)
